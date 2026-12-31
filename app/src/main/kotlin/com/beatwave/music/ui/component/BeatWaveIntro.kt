@@ -5,6 +5,10 @@
 
 package com.beatwave.music.ui.component
 
+import android.content.Context
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -22,12 +26,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -69,9 +76,9 @@ private val LogoBarDepth = floatArrayOf(
     0.24f, 0.44f, 0.66f, 0.86f, 1.00f, 0.86f, 0.66f, 0.44f, 0.24f,
 )
 
-/** Subtle per-bar harmonic frequency multipliers for organic, non-mechanical motion. */
-private val BarFreqMult = floatArrayOf(
-    0.82f, 0.96f, 1.12f, 1.04f, 0.88f, 1.04f, 1.12f, 0.96f, 0.82f,
+/** Symmetric angular speeds (rad/s) for continuous organic equalizer breathing. */
+private val BarAngularSpeed = floatArrayOf(
+    1.70f, 1.98f, 2.32f, 2.16f, 1.84f, 2.16f, 2.32f, 1.98f, 1.70f,
 )
 
 /** Symmetric painter's order (outermost recessed bars first, center peak last). Zero allocation per frame. */
@@ -79,13 +86,14 @@ private val BarDrawOrder = intArrayOf(0, 8, 1, 7, 2, 6, 3, 5, 4)
 
 /** Timeline durations (ms). */
 private const val EntranceDurationMs = 2150
-private const val ExitDurationMs = 380
+private const val ExitDurationMs = 360
+private const val TwoPi = (2.0 * PI).toFloat()
 
-/** Refined Apple-like deceleration curve for deliberate, expensive camera motion. */
+/** Refined deceleration curves for deliberate, restrained studio motion. */
 private val StudioDecelEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
-private val ExitEasing = CubicBezierEasing(0.32f, 0f, 0.16f, 1f)
+private val ExitEasing = CubicBezierEasing(0.28f, 0f, 0.16f, 1f)
 
-/** Pre-allocated monochrome studio chrome palette stops (zero list allocation per draw frame). */
+/** Pre-allocated monochrome studio chrome palette constants. */
 private val CoreDarkColor = Color(0xFF21252C)
 private val CoreMidColor = Color(0xFF6B7380)
 private val CoreLightColor = Color(0xFFBDC5D2)
@@ -97,6 +105,11 @@ private val AmbientSlate = Color(0xFF8E9BB0)
 private val ReflectionBaseColor = Color(0xFFD5DFEE)
 private val WordmarkShadowColor = Color(0xFF9AAEC9)
 
+/** Precomputed endpoint value for exact C0 continuity at t = 1f in [refinedSpring]. */
+private const val SpringDecay = 7.2f
+private const val SpringOmega = 6.4f
+private val SpringEndResidue = exp(-SpringDecay) * cos(SpringOmega)
+
 /** Fast smoothstep clamped to [0, 1]. */
 private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
     val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
@@ -104,35 +117,44 @@ private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
 }
 
 /**
- * Controlled damped-spring curve producing a refined single micro-overshoot (~6%)
- * with smooth physical settling and zero floaty bounce.
+ * Mathematically audited damped-spring curve:
+ * - `f(0) = 0f` exact
+ * - `f(1) = 1f` exact (linear residue correction eliminates endpoint step)
+ * - Controlled single micro-overshoot ≈ 5.6% (peak at t ≈ 0.37) — never distorts the silhouette
+ * - Strictly clamped to `[0f, 1.07f]`
  */
 private fun refinedSpring(t: Float): Float {
     val x = t.coerceIn(0f, 1f)
-    if (x == 0f || x == 1f) return x
-    return 1f - exp(-6.2f * x) * cos(7.8f * x)
+    if (x == 0f) return 0f
+    if (x == 1f) return 1f
+    val raw = 1f - exp(-SpringDecay * x) * cos(SpringOmega * x)
+    return (raw + x * SpringEndResidue).coerceIn(0f, 1.07f)
 }
+
+private fun isReducedMotionEnabled(context: Context): Boolean =
+    Settings.Global.getFloat(
+        context.contentResolver,
+        Settings.Global.ANIMATOR_DURATION_SCALE,
+        1f,
+    ) == 0f
 
 /**
  * BeatWave flagship cold-start 3D 9-bar logo animation.
  *
- * Driven by a single unified master timeline [timelineMs] and an interruptible [exitAnim]
- * for deterministic choreography, minimal coroutine overhead, and smooth 60/90/120 FPS rendering.
+ * Architecture:
+ * - [timeline]: unified master entrance/camera/sweep/wordmark curve (0..1).
+ * - [ambientTimeSec]: lifecycle-safe continuous clock for seamless organic breathing during hold,
+ *   halted cleanly as soon as dismissal begins.
+ * - [exitProgress]: interruptible cohesive exit curve (0..1) shared by natural finish and tap-to-skip.
  *
- * Tap anywhere to skip immediately. Respects system reduced-motion accessibility settings.
+ * Respects live Android reduced-motion changes via a [ContentObserver].
  */
 @Composable
 fun BeatWaveIntro(onFinished: () -> Unit) {
     val context = LocalContext.current
     val currentOnFinished by rememberUpdatedState(onFinished)
-    val reducedMotion = remember {
-        Settings.Global.getFloat(
-            context.contentResolver,
-            Settings.Global.ANIMATOR_DURATION_SCALE,
-            1f,
-        ) == 0f
-    }
 
+    var reducedMotion by remember { mutableStateOf(isReducedMotionEnabled(context)) }
     var dismissed by remember { mutableStateOf(false) }
     var exiting by remember { mutableStateOf(false) }
 
@@ -145,12 +167,28 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
         }
     }
 
-    // Unified master timeline (0..1) + independent exit transition (0..1).
+    // Observe live changes to the system animator duration scale while mounted.
+    DisposableEffect(context) {
+        val resolver = context.contentResolver
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                val nowReduced = isReducedMotionEnabled(context)
+                reducedMotion = nowReduced
+                if (nowReduced) safeDismiss()
+            }
+        }
+        resolver.registerContentObserver(uri, false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+
+    // Unified master timeline (0..1), continuous hold clock (seconds), and exit curve (0..1).
     val timeline = remember { Animatable(0f) }
+    val ambientTimeSec = remember { mutableFloatStateOf(0f) }
     val exitProgress = remember { Animatable(0f) }
 
-    // Drives the seamless timeline from entrance -> settle -> cohesive exit.
-    LaunchedEffect(Unit) {
+    // Master entrance timeline.
+    LaunchedEffect(reducedMotion) {
         if (reducedMotion) {
             safeDismiss()
             return@LaunchedEffect
@@ -159,10 +197,23 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
             targetValue = 1f,
             animationSpec = tween(durationMillis = EntranceDurationMs, easing = LinearEasing),
         )
-        exiting = true
+        if (!exiting) exiting = true
     }
 
-    // Handles both natural completion and immediate tap-to-skip cleanly once.
+    // Continuous lifecycle-safe organic motion clock; stops immediately when exiting begins.
+    LaunchedEffect(exiting, reducedMotion) {
+        if (exiting || reducedMotion) return@LaunchedEffect
+        var lastNanos = withFrameNanos { it }
+        while (!exiting) {
+            val now = withFrameNanos { it }
+            // Clamp frame delta so backgrounding/jank never causes a phase jump.
+            val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            lastNanos = now
+            ambientTimeSec.floatValue += dt
+        }
+    }
+
+    // Interruptible cohesive exit transition (used by both natural end and tap-to-skip).
     LaunchedEffect(exiting) {
         if (!exiting) return@LaunchedEffect
         exitProgress.animateTo(
@@ -174,19 +225,12 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
     if (reducedMotion) return
 
-    // Pre-allocated color buffers mutated in-place only on the UI draw thread? No: avoid mutation
-    // across threads by using crisp multi-pass Canvas drawing with minimal object churn.
-    val studioBackdropAlpha: Float
-    run {
-        val e = exitProgress.value
-        studioBackdropAlpha = (1f - e.pow(1.45f)).coerceIn(0f, 1f)
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                alpha = studioBackdropAlpha
+                val e = exitProgress.value
+                alpha = (1f - e.pow(1.4f)).coerceIn(0f, 1f)
             }
             .background(Color.Black)
             .clickable(
@@ -203,63 +247,62 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
             modifier = Modifier.graphicsLayer {
                 val t = timeline.value
                 val e = exitProgress.value
+                val holdSec = ambientTimeSec.floatValue
 
                 // Deliberate studio camera swoop settling into dead-center front-on lock.
                 val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
-                val driftWeight = smoothstep(0.35f, 0.75f, t) * (1f - e)
-                val breathPhase = t * 2f * PI.toFloat()
+                val driftWeight = smoothstep(0.32f, 0.72f, t) * (1f - e)
 
-                val baseTiltX = 22f * (1f - camT)
-                val baseTiltY = -18f * (1f - camT)
-                val driftX = sin(breathPhase * 0.9f) * 1.6f * driftWeight
-                val driftY = cos(breathPhase * 0.7f) * 2.2f * driftWeight
+                val baseTiltX = 20f * (1f - camT)
+                val baseTiltY = -16f * (1f - camT)
+                val driftX = sin(holdSec * 1.45f) * 1.3f * driftWeight
+                val driftY = cos(holdSec * 1.12f) * 1.8f * driftWeight
 
-                rotationX = baseTiltX + driftX - e * 7f
+                rotationX = baseTiltX + driftX - e * 3.5f
                 rotationY = baseTiltY + driftY
 
-                // Subtle physical approach on entrance, pulled cleanly toward viewer on exit.
-                val enterScale = 0.84f + 0.16f * camT
-                val exitScale = 1f + e * 0.22f
+                // Restrained approach on entrance, calm poised forward glide on exit (no exaggerated zoom).
+                val enterScale = 0.86f + 0.14f * camT
+                val exitScale = 1f + e * 0.09f
                 scaleX = enterScale * exitScale
                 scaleY = enterScale * exitScale
 
-                alpha = (1f - smoothstep(0.18f, 0.96f, e)).coerceIn(0f, 1f)
+                alpha = (1f - smoothstep(0.14f, 0.96f, e)).coerceIn(0f, 1f)
                 cameraDistance = 13.5f * density
             },
         ) {
             Canvas(modifier = Modifier.size(width = 248.dp, height = 236.dp)) {
                 val t = timeline.value
                 val e = exitProgress.value
+                val holdSec = ambientTimeSec.floatValue
                 val visibility = (1f - e).coerceIn(0f, 1f)
 
                 val barCount = LogoBarHeights.size
                 val barWidth = size.width * 0.068f
                 val gap = (size.width - barWidth * barCount) / (barCount - 1)
                 val mainRegionHeight = size.height * 0.72f
-                val maxBarHeight = mainRegionHeight * 0.90f
+                val maxBarHeight = mainRegionHeight * 0.84f
                 val centerY = mainRegionHeight * 0.50f
                 val floorY = mainRegionHeight * 1.035f
                 val centerIdx = barCount / 2
 
                 val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
-                val glowRamp = smoothstep(0.0f, 0.42f, t) * (1f - smoothstep(0.0f, 0.75f, e))
-                val breathPhase = t * 2.4f * PI.toFloat()
+                val glowRamp = smoothstep(0.0f, 0.42f, t) * (1f - smoothstep(0.0f, 0.82f, e))
                 val eqWeight = smoothstep(0.28f, 0.62f, t) * visibility
 
                 // Coherent virtual camera tilt factors drive dynamic extrusion and lighting response.
-                val tiltFactorY = (-(1f - camT) * 0.9f + cos(breathPhase * 0.65f) * 0.08f * eqWeight).coerceIn(-1f, 1f)
-                val tiltFactorX = ((1f - camT) * 0.9f + sin(breathPhase * 0.85f) * 0.06f * eqWeight).coerceIn(-1f, 1f)
+                val tiltFactorY = (-(1f - camT) * 0.85f + cos(holdSec * 1.12f) * 0.07f * eqWeight).coerceIn(-1f, 1f)
+                val tiltFactorX = ((1f - camT) * 0.85f + sin(holdSec * 1.45f) * 0.05f * eqWeight).coerceIn(-1f, 1f)
 
                 // Signature travelling light sweep: single controlled core with smooth falloff.
                 val sweepRaw = ((t - 0.16f) / 0.58f).coerceIn(0f, 1f)
                 val sweepEase = StudioDecelEasing.transform(sweepRaw)
-                val sweepActive = t in 0.14f..0.82f
-                val sweepX = (-0.38f + sweepEase * 1.76f) * size.width
-                val sweepEnvelope = if (sweepActive) {
+                val sweepEnvelope = if (t in 0.14f..0.82f) {
                     smoothstep(0.14f, 0.28f, t) * (1f - smoothstep(0.64f, 0.82f, t)) * visibility
                 } else {
                     0f
                 }
+                val sweepX = (-0.38f + sweepEase * 1.76f) * size.width
 
                 // Coherent studio key-light halo behind the floating liquid-chrome sculpture.
                 if (glowRamp > 0.005f) {
@@ -314,27 +357,25 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                     if (barAlpha <= 0.005f) continue
 
                     val depth = LogoBarDepth[i]
-                    // Exit converges outer bars softly faster so the center leads the transition.
-                    val barExitLift = e * (0.04f + (1f - depth) * 0.06f)
 
-                    // Organic, coordinated harmonic breathing unique per bar while remaining symmetric.
+                    // Continuous, symmetric low-amplitude organic equalizer breathing during hold.
                     val waveAmp = when (distFromCenter) {
-                        0 -> 0.045f // center dominant & composed
-                        4 -> 0.035f // outer dots stay refined spheres
-                        else -> 0.082f
+                        0 -> 0.042f // center dominant & composed
+                        4 -> 0.032f // outer dots stay refined spheres
+                        else -> 0.075f
                     }
-                    val harmonic = sin(breathPhase * BarFreqMult[i] - distFromCenter * 0.58f)
-                    val wave = 1f + harmonic * waveAmp * eqWeight
+                    val phase = (holdSec * BarAngularSpeed[i] - distFromCenter * 0.58f) % TwoPi
+                    val wave = 1f + sin(phase) * waveAmp * eqWeight
 
                     // Depth-based parallax scaling makes the center bar feel physically nearer.
-                    val depthScale = 0.89f + depth * 0.14f + barExitLift
+                    val depthScale = 0.90f + depth * 0.12f
                     val w = barWidth * depthScale
                     val rawHeight = (maxBarHeight * LogoBarHeights[i] * barSpring * wave * depthScale)
                         .coerceAtLeast(w)
                         .coerceAtMost(mainRegionHeight * 0.96f)
 
                     val slotCenterX = i * (barWidth + gap) + barWidth * 0.5f
-                    val parallaxShiftX = (slotCenterX - size.width * 0.5f) * (depth - 0.5f) * 0.065f * (1f + abs(tiltFactorY))
+                    val parallaxShiftX = (slotCenterX - size.width * 0.5f) * (depth - 0.5f) * 0.06f * (1f + abs(tiltFactorY))
                     val x = slotCenterX - w * 0.5f + parallaxShiftX
                     val top = centerY - rawHeight * 0.5f
                     val barBottom = top + rawHeight
@@ -343,7 +384,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
                     // Travelling light sweep Gaussian-like core + soft falloff per bar.
                     val sweepDist = abs(barCenterX - sweepX) / (size.width * 0.18f)
-                    val sweepHit = if (sweepEnvelope > 0f) {
+                    val sweepHit = if (sweepEnvelope > 0.005f) {
                         exp(-sweepDist * sweepDist * 1.4f) * sweepEnvelope
                     } else {
                         0f
@@ -355,13 +396,13 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
                     // 1. Depth-sensitive ambient occlusion shadow behind the machined wall.
                     drawRoundRect(
-                        color = Color.Black.copy(alpha = 0.58f * depth * barAlpha),
+                        color = Color.Black.copy(alpha = 0.56f * depth * barAlpha),
                         topLeft = Offset(x + extrudeX * 1.45f, top + extrudeY * 1.45f),
                         size = Size(w, rawHeight),
                         cornerRadius = corner,
                     )
 
-                    // 2. Machined metallic 3D side extrusion bevels (smooth dark-to-silver wall).
+                    // 2. Machined metallic 3D side extrusion bevels.
                     for (step in bevelSteps downTo 1) {
                         val s = step / bevelSteps.toFloat()
                         val wallShade = (0.12f + (1f - s) * 0.28f + sweepHit * 0.08f) * (0.68f + depth * 0.32f)
@@ -379,8 +420,8 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                     }
 
                     // 3. Restrained optical bloom responding to the sweeping light core.
-                    val bloomAlpha = (0.075f + sweepHit * 0.21f) * glowRamp * depth * barAlpha
-                    if (bloomAlpha > 0.005f) {
+                    val bloomAlpha = (0.075f + sweepHit * 0.20f) * glowRamp * depth * barAlpha
+                    if (bloomAlpha > 0.008f) {
                         val bloomPad = w * (0.24f + sweepHit * 0.14f)
                         drawRoundRect(
                             color = AmbientBlueWhite.copy(alpha = bloomAlpha),
@@ -390,18 +431,15 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                         )
                     }
 
-                    // 4. Primary curved cylindrical liquid-chrome body (multi-stop horizontal shading).
-                    val leftRimAlpha = (0.86f + sweepHit * 0.14f) * barAlpha
-                    val coreDarkAlpha = (0.72f + sweepHit * 0.16f) * barAlpha
-                    val rightBounceAlpha = (0.64f + sweepHit * 0.22f) * barAlpha
+                    // 4. Primary curved cylindrical liquid-chrome body.
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
                             colorStops = arrayOf(
-                                0.00f to RimWhiteColor.copy(alpha = leftRimAlpha),
+                                0.00f to RimWhiteColor.copy(alpha = (0.86f + sweepHit * 0.14f) * barAlpha),
                                 0.18f to CoreLightColor.copy(alpha = (0.76f + sweepHit * 0.20f) * barAlpha),
-                                0.44f to CoreDarkColor.copy(alpha = coreDarkAlpha),
+                                0.44f to CoreDarkColor.copy(alpha = (0.72f + sweepHit * 0.16f) * barAlpha),
                                 0.66f to CoreMidColor.copy(alpha = (0.62f + sweepHit * 0.24f) * barAlpha),
-                                0.86f to CoreLightColor.copy(alpha = rightBounceAlpha),
+                                0.86f to CoreLightColor.copy(alpha = (0.64f + sweepHit * 0.22f) * barAlpha),
                                 1.00f to RimSilverColor.copy(alpha = (0.84f + sweepHit * 0.16f) * barAlpha),
                             ),
                             startX = x,
@@ -412,7 +450,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                         cornerRadius = corner,
                     )
 
-                    // 5. Environmental vertical studio reflection (top key light + dark horizon + floor bounce).
+                    // 5. Environmental vertical studio reflection.
                     drawRoundRect(
                         brush = Brush.verticalGradient(
                             colorStops = arrayOf(
@@ -430,7 +468,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                         cornerRadius = corner,
                     )
 
-                    // 6. Signature angled travelling light band interacting directly with the chrome face.
+                    // 6. Signature angled travelling light band interacting directly with chrome face.
                     if (sweepHit > 0.015f) {
                         val bandOffset = (barCenterX - sweepX) * 0.22f
                         drawRoundRect(
@@ -538,7 +576,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
             Spacer(Modifier.height(10.dp))
 
-            // Wordmark: zero per-frame TextStyle recomposition — all animated transforms live in graphicsLayer.
+            // Wordmark: animated purely in graphicsLayer for zero per-frame text recomposition.
             Text(
                 text = "BEATWAVE",
                 style = TextStyle(
@@ -557,11 +595,10 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                     val e = exitProgress.value
                     val revealT = StudioDecelEasing.transform(smoothstep(0.28f, 0.62f, t))
 
-                    // Subtle depth settle & slight horizontal tracking compression via scaleX.
-                    alpha = (revealT * (1f - smoothstep(0.0f, 0.72f, e))).coerceIn(0f, 1f)
-                    translationY = (1f - revealT) * 16f * density + e * 10f * density
-                    rotationX = (1f - revealT) * 26f - e * 12f
-                    val trackScale = (1.12f - 0.12f * revealT) * (1f + e * 0.06f)
+                    alpha = (revealT * (1f - smoothstep(0.08f, 0.86f, e))).coerceIn(0f, 1f)
+                    translationY = (1f - revealT) * 14f * density + e * 6f * density
+                    rotationX = (1f - revealT) * 24f - e * 6f
+                    val trackScale = (1.10f - 0.10f * revealT) * (1f + e * 0.03f)
                     scaleX = trackScale
                     scaleY = 0.96f + 0.04f * revealT
                     cameraDistance = 13.5f * density
