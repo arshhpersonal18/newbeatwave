@@ -110,8 +110,8 @@ private const val SpringDecay = 7.2f
 private const val SpringOmega = 6.4f
 private val SpringEndResidue = exp(-SpringDecay) * cos(SpringOmega)
 
-/** Fast smoothstep clamped to [0, 1]. */
-private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+/** Fast introSmoothstep clamped to [0, 1]. */
+private fun introSmoothstep(edge0: Float, edge1: Float, x: Float): Float {
     val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
     return t * t * (3f - 2f * t)
 }
@@ -251,7 +251,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
                 // Deliberate studio camera swoop settling into dead-center front-on lock.
                 val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
-                val driftWeight = smoothstep(0.32f, 0.72f, t) * (1f - e)
+                val driftWeight = introSmoothstep(0.32f, 0.72f, t) * (1f - e)
 
                 val baseTiltX = 20f * (1f - camT)
                 val baseTiltY = -16f * (1f - camT)
@@ -267,7 +267,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                 scaleX = enterScale * exitScale
                 scaleY = enterScale * exitScale
 
-                alpha = (1f - smoothstep(0.14f, 0.96f, e)).coerceIn(0f, 1f)
+                alpha = (1f - introSmoothstep(0.14f, 0.96f, e)).coerceIn(0f, 1f)
                 cameraDistance = 13.5f * density
             },
         ) {
@@ -287,8 +287,8 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                 val centerIdx = barCount / 2
 
                 val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
-                val glowRamp = smoothstep(0.0f, 0.42f, t) * (1f - smoothstep(0.0f, 0.82f, e))
-                val eqWeight = smoothstep(0.28f, 0.62f, t) * visibility
+                val glowRamp = introSmoothstep(0.0f, 0.42f, t) * (1f - introSmoothstep(0.0f, 0.82f, e))
+                val eqWeight = introSmoothstep(0.28f, 0.62f, t) * visibility
 
                 // Coherent virtual camera tilt factors drive dynamic extrusion and lighting response.
                 val tiltFactorY = (-(1f - camT) * 0.85f + cos(holdSec * 1.12f) * 0.07f * eqWeight).coerceIn(-1f, 1f)
@@ -298,7 +298,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                 val sweepRaw = ((t - 0.16f) / 0.58f).coerceIn(0f, 1f)
                 val sweepEase = StudioDecelEasing.transform(sweepRaw)
                 val sweepEnvelope = if (t in 0.14f..0.82f) {
-                    smoothstep(0.14f, 0.28f, t) * (1f - smoothstep(0.64f, 0.82f, t)) * visibility
+                    introSmoothstep(0.14f, 0.28f, t) * (1f - introSmoothstep(0.64f, 0.82f, t)) * visibility
                 } else {
                     0f
                 }
@@ -353,7 +353,7 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                     if (barLocalT <= 0.005f) continue
 
                     val barSpring = refinedSpring(barLocalT)
-                    val barAlpha = (smoothstep(0f, 0.22f, barLocalT) * visibility).coerceIn(0f, 1f)
+                    val barAlpha = (introSmoothstep(0f, 0.22f, barLocalT) * visibility).coerceIn(0f, 1f)
                     if (barAlpha <= 0.005f) continue
 
                     val depth = LogoBarDepth[i]
@@ -593,9 +593,9 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                 modifier = Modifier.graphicsLayer {
                     val t = timeline.value
                     val e = exitProgress.value
-                    val revealT = StudioDecelEasing.transform(smoothstep(0.28f, 0.62f, t))
+                    val revealT = StudioDecelEasing.transform(introSmoothstep(0.28f, 0.62f, t))
 
-                    alpha = (revealT * (1f - smoothstep(0.08f, 0.86f, e))).coerceIn(0f, 1f)
+                    alpha = (revealT * (1f - introSmoothstep(0.08f, 0.86f, e))).coerceIn(0f, 1f)
                     translationY = (1f - revealT) * 14f * density + e * 6f * density
                     rotationX = (1f - revealT) * 24f - e * 6f
                     val trackScale = (1.10f - 0.10f * revealT) * (1f + e * 0.03f)
