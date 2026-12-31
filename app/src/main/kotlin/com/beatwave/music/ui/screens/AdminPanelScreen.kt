@@ -5,13 +5,10 @@
 
 package com.beatwave.music.ui.screens
 
-import android.app.ActivityManager
-import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,11 +16,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -41,133 +36,42 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
-import com.beatwave.music.BuildConfig
-import com.beatwave.music.R
-import com.beatwave.music.constants.BeatWaveCloudSyncEnabledKey
-import com.beatwave.music.constants.BeatWaveSupabaseAnonKeyKey
-import com.beatwave.music.constants.BeatWaveSupabaseUrlKey
-import com.beatwave.music.constants.LiquidGlassPerformanceModeKey
-import com.beatwave.music.ui.component.GlassPerformanceMode
-import com.beatwave.music.ui.component.IosSettingsGroup
-import com.beatwave.music.ui.component.IosSettingsItem
-import com.beatwave.music.ui.component.isGlassSupported
+import com.beatwave.music.data.BeatWaveFirestore
+import com.beatwave.music.ui.component.SymbolIcon
+import com.beatwave.music.ui.component.sf
+import com.beatwave.music.ui.component.shapes.ContinuousRoundedRectangle
 import com.beatwave.music.ui.ios.compat.AlertDialog
-import com.beatwave.music.ui.ios.compat.AppTheme
+import com.beatwave.music.ui.ios.compat.HorizontalDivider
 import com.beatwave.music.ui.ios.compat.Switch
 import com.beatwave.music.ui.ios.compat.Text
 import com.beatwave.music.ui.ios.compat.TextButton
+import com.beatwave.music.ui.ios.foundation.IosMetrics
+import com.beatwave.music.ui.ios.foundation.IosTheme
 import com.beatwave.music.ui.screens.settings.SettingsPage
-import com.beatwave.music.utils.PlaybackLogManager
-import com.beatwave.music.utils.rememberEnumPreference
-import com.beatwave.music.utils.rememberPreference
-import kotlinx.coroutines.Dispatchers
+import com.google.firebase.Timestamp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
-import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-// Peak-security gate: only a build-time salted SHA-256 digest from BuildConfig is used — never plaintext.
-private const val ADMIN_PASSWORD_SALT = "bw_admin_v1_salt:"
 private const val MAX_FAILED_ATTEMPTS = 5
 private const val LOCKOUT_DURATION_MS = 30_000L
 
-private val CategoryFilters = listOf("All", "Feature", "Bug", "Design", "Other")
-private val StatusFilters = listOf("All", "Open", "Reviewed", "Resolved")
-private val StatusValues = listOf("open", "reviewed", "resolved")
-
-private val SubmissionTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy • HH:mm")
+private val FeedbackTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy • HH:mm")
     .withZone(ZoneId.systemDefault())
 
-private data class AdminSubmission(
-    val id: String,
-    val category: String,
-    val title: String,
-    val details: String,
-    val contact: String?,
-    val appVersion: String?,
-    val status: String,
-    val createdAt: String,
-)
+private fun formatTimestamp(ts: Timestamp?): String =
+    ts?.toDate()?.toInstant()?.let { FeedbackTimeFormatter.format(it) }.orEmpty()
 
-private fun verifyAdminPasscode(input: String): Boolean {
-    val expectedHex = BuildConfig.ADMIN_PASSWORD_HASH.trim().lowercase()
-    if (input.isBlank() || expectedHex.isEmpty() || expectedHex.length % 2 != 0) return false
-    val expected = runCatching {
-        ByteArray(expectedHex.length / 2) { i ->
-            expectedHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-    }.getOrNull() ?: return false
-    val digest = MessageDigest.getInstance("SHA-256")
-        .digest((ADMIN_PASSWORD_SALT + input).toByteArray(Charsets.UTF_8))
-    return MessageDigest.isEqual(digest, expected)
-}
-
-private fun JSONObject.optNullableString(key: String): String? =
-    if (isNull(key)) null else optString(key).trim().takeIf { it.isNotEmpty() }
-
-private fun extractRpcError(rawBody: String): String? {
-    val trimmed = rawBody.trim()
-    if (trimmed.isEmpty()) return null
-    val parsed = runCatching {
-        val json = JSONObject(trimmed)
-        listOf("message", "error_description", "error", "details")
-            .firstNotNullOfOrNull { key -> json.optNullableString(key) }
-    }.getOrNull()
-    return (parsed ?: trimmed).take(140)
-}
-
-private fun formatIsoTimestamp(iso: String): String =
-    runCatching { SubmissionTimeFormatter.format(Instant.parse(iso)) }
-        .getOrElse { iso.take(19).replace('T', ' ') }
-
-private suspend fun postSupabaseRpc(
-    baseUrl: String,
-    apiKey: String,
-    rpcName: String,
-    payload: JSONObject,
-): Result<String> = withContext(Dispatchers.IO) {
-    runCatching {
-        val conn = (URL("$baseUrl/rest/v1/rpc/$rpcName").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 8000
-            doOutput = true
-            useCaches = false
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("apikey", apiKey)
-            setRequestProperty("Authorization", "Bearer $apiKey")
-        }
-        try {
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) {
-                val detail = extractRpcError(body)
-                throw IllegalStateException(if (detail != null) "HTTP $code: $detail" else "HTTP $code")
-            }
-            body
-        } finally {
-            conn.disconnect()
-        }
-    }
+private enum class FeedbackTab(val label: String) {
+    PENDING("Pending"),
+    ACCEPTED("Accepted"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -175,20 +79,22 @@ private suspend fun postSupabaseRpc(
 fun AdminPanelScreen(navController: NavController) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val isDark = AppTheme.colorScheme.surface.luminance() <= 0.5f
-    val cardBg = if (isDark) Color(0xFF1C1C1E) else Color(0xFFF2F2F4)
-    val hairline = AppTheme.colorScheme.onSurface.copy(alpha = 0.08f)
-    val hintColor = AppTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-    val isAdminConfigured = BuildConfig.ADMIN_PASSWORD_HASH.isNotBlank()
+    val colors = IosTheme.colors
+    val groupShape = ContinuousRoundedRectangle(IosMetrics.GroupedCornerRadius)
 
-    // Session-only unlock: automatically re-locks whenever leaving the Admin Panel.
+    // Session-only unlock verified directly against Firestore `config/admin.password`.
     var unlocked by remember { mutableStateOf(false) }
-    var sessionPasscode by remember { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
+    var checkingAuth by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
     var failedAttempts by remember { mutableIntStateOf(0) }
     var lockoutUntilMs by remember { mutableLongStateOf(0L) }
     var remainingLockSeconds by remember { mutableIntStateOf(0) }
+
+    // Ensure Firestore documents/fields exist as soon as the admin screen opens.
+    LaunchedEffect(Unit) {
+        BeatWaveFirestore.ensureInitialized()
+    }
 
     LaunchedEffect(lockoutUntilMs) {
         while (lockoutUntilMs > System.currentTimeMillis()) {
@@ -201,116 +107,138 @@ fun AdminPanelScreen(navController: NavController) {
     if (!unlocked) {
         SettingsPage(
             navController = navController,
-            title = "Admin panel",
-            pageColor = AppTheme.colorScheme.background,
+            title = "Admin Panel",
+            pageColor = colors.systemGroupedBackground,
             horizontalPadding = 16.dp,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(cardBg)
-                    .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
+                    .clip(groupShape)
+                    .background(colors.secondarySystemGroupedBackground)
                     .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SymbolIcon(
+                        symbol = sf("lock"),
+                        contentDescription = null,
+                        size = 22.dp,
+                        tint = colors.systemBlue,
+                    )
+                    Text(
+                        text = "Admin Verification",
+                        style = IosTheme.typography.headline,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.label,
+                    )
+                }
+
                 Text(
-                    text = "Authentication required",
-                    style = AppTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = AppTheme.colorScheme.onSurface,
+                    text = "Enter the admin password stored in Firestore to manage announcements and user feedbacks.",
+                    style = IosTheme.typography.subhead,
+                    color = colors.secondaryLabel,
                 )
-                Text(
-                    text = if (isAdminConfigured) {
-                        "Protected with salted SHA-256 verification and brute-force lockout."
-                    } else {
-                        "Admin password is not configured in this build. Set ADMIN_PASSWORD in .env and rebuild."
-                    },
-                    style = AppTheme.typography.bodySmall,
-                    color = if (isAdminConfigured) AppTheme.colorScheme.onSurfaceVariant else Color(0xFFFF9F0A),
-                )
+
                 BasicTextField(
                     value = passwordInput,
-                    onValueChange = { passwordInput = it; authError = null },
+                    onValueChange = {
+                        passwordInput = it
+                        authError = null
+                    },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    textStyle = TextStyle(
-                        color = AppTheme.colorScheme.onSurface,
-                        fontSize = 15.sp,
+                    textStyle = IosTheme.typography.body.copy(
+                        color = colors.label,
                         fontFamily = FontFamily.Monospace,
                     ),
-                    cursorBrush = SolidColor(AppTheme.colorScheme.primary),
-                    decorationBox = { innerTextField ->
+                    cursorBrush = SolidColor(colors.systemBlue),
+                    decorationBox = { inner ->
                         Box {
                             if (passwordInput.isEmpty()) {
                                 Text(
-                                    text = "Enter admin password",
-                                    style = TextStyle(
-                                        color = hintColor,
-                                        fontSize = 15.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    ),
+                                    text = "Admin password",
+                                    style = IosTheme.typography.body.copy(fontFamily = FontFamily.Monospace),
+                                    color = colors.tertiaryLabel,
                                 )
                             }
-                            innerTextField()
+                            inner()
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(AppTheme.colorScheme.background)
-                        .border(0.75.dp, hairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                        .background(colors.tertiarySystemGroupedBackground)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                 )
+
                 authError?.let { msg ->
-                    Text(msg, style = AppTheme.typography.bodySmall, color = Color(0xFFFF453A))
+                    Text(msg, style = IosTheme.typography.footnote, color = colors.systemRed)
                 }
+
                 if (remainingLockSeconds > 0) {
                     Text(
                         text = "Locked for ${remainingLockSeconds}s due to failed attempts",
-                        style = AppTheme.typography.bodySmall,
-                        color = Color(0xFFFF9F0A),
+                        style = IosTheme.typography.footnote,
+                        color = colors.systemOrange,
                     )
                 }
+
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(
-                            if (remainingLockSeconds > 0) AppTheme.colorScheme.onSurface.copy(alpha = 0.25f)
-                            else AppTheme.colorScheme.onSurface
+                            if (remainingLockSeconds > 0 || checkingAuth) colors.systemBlue.copy(alpha = 0.45f)
+                            else colors.systemBlue,
                         )
-                        .clickable(enabled = remainingLockSeconds == 0) {
-                            if (!isAdminConfigured) {
-                                passwordInput = ""
-                                authError = "Admin password is not configured in this build"
+                        .clickable(enabled = remainingLockSeconds == 0 && !checkingAuth) {
+                            val candidate = passwordInput
+                            if (candidate.isBlank()) {
+                                authError = "Enter the password"
                                 return@clickable
                             }
-                            val candidate = passwordInput
-                            passwordInput = ""
-                            if (verifyAdminPasscode(candidate)) {
-                                failedAttempts = 0
-                                authError = null
-                                sessionPasscode = candidate
-                                unlocked = true
-                            } else {
-                                failedAttempts++
-                                if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
-                                    lockoutUntilMs = System.currentTimeMillis() + LOCKOUT_DURATION_MS
-                                    failedAttempts = 0
-                                    authError = "Too many failed attempts"
-                                } else {
-                                    val left = MAX_FAILED_ATTEMPTS - failedAttempts
-                                    authError = "Invalid password ($left attempt${if (left == 1) "" else "s"} left)"
+                            checkingAuth = true
+                            authError = null
+                            scope.launch {
+                                val result = BeatWaveFirestore.verifyAdminPassword(candidate)
+                                checkingAuth = false
+                                passwordInput = ""
+                                result.onSuccess { matches ->
+                                    if (matches) {
+                                        failedAttempts = 0
+                                        unlocked = true
+                                    } else {
+                                        failedAttempts++
+                                        if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
+                                            lockoutUntilMs = System.currentTimeMillis() + LOCKOUT_DURATION_MS
+                                            failedAttempts = 0
+                                            authError = "Too many failed attempts"
+                                        } else {
+                                            val left = MAX_FAILED_ATTEMPTS - failedAttempts
+                                            authError = "Invalid password ($left attempt${if (left == 1) "" else "s"} left)"
+                                        }
+                                    }
+                                }.onFailure { err ->
+                                    authError = err.message?.take(120) ?: "Failed to reach Firestore"
                                 }
                             }
                         },
                 ) {
                     Text(
-                        text = if (remainingLockSeconds > 0) "Locked (${remainingLockSeconds}s)" else "Unlock",
-                        style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = AppTheme.colorScheme.surface,
+                        text = when {
+                            checkingAuth -> "Checking…"
+                            remainingLockSeconds > 0 -> "Locked (${remainingLockSeconds}s)"
+                            else -> "Unlock"
+                        },
+                        style = IosTheme.typography.headline,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
                     )
                 }
             }
@@ -318,695 +246,489 @@ fun AdminPanelScreen(navController: NavController) {
         return
     }
 
-    val (supabaseUrl, onSupabaseUrlChange) = rememberPreference(BeatWaveSupabaseUrlKey, BuildConfig.SUPABASE_URL)
-    val (supabaseAnonKey, onSupabaseAnonKeyChange) = rememberPreference(BeatWaveSupabaseAnonKeyKey, BuildConfig.SUPABASE_PUBLISHABLE_KEY)
-    val (cloudSyncEnabled, onCloudSyncEnabledChange) = rememberPreference(BeatWaveCloudSyncEnabledKey, false)
-    val (glassMode) = rememberEnumPreference(LiquidGlassPerformanceModeKey, GlassPerformanceMode.AUTO)
+    // Unlocked state: 2 sections — Announcement & Feedbacks (Pending / Accepted).
+    var announcementEnabled by remember { mutableStateOf(false) }
+    var announcementTitle by remember { mutableStateOf("") }
+    var announcementMessage by remember { mutableStateOf("") }
+    var announcementVersion by remember { mutableLongStateOf(0L) }
+    var savingAnnouncement by remember { mutableStateOf(false) }
 
-    var urlDraft by remember(supabaseUrl) { mutableStateOf(supabaseUrl.ifBlank { BuildConfig.SUPABASE_URL }) }
-    var keyDraft by remember(supabaseAnonKey) { mutableStateOf(supabaseAnonKey.ifBlank { BuildConfig.SUPABASE_PUBLISHABLE_KEY }) }
-    var pingStatus by remember { mutableStateOf("Not tested") }
-    var pingOk by remember { mutableStateOf<Boolean?>(null) }
-    var pinging by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(FeedbackTab.PENDING) }
+    var pendingFeedbacks by remember { mutableStateOf<List<BeatWaveFirestore.PendingFeedback>>(emptyList()) }
+    var acceptedFeedbacks by remember { mutableStateOf<List<BeatWaveFirestore.AcceptedFeedback>>(emptyList()) }
+    var loadingFeedbacks by remember { mutableStateOf(false) }
+    var feedbacksError by remember { mutableStateOf<String?>(null) }
+    var busyId by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteItem by remember { mutableStateOf<BeatWaveFirestore.AcceptedFeedback?>(null) }
 
-    val activeBaseUrl = urlDraft.trim().trimEnd('/')
-    val activeKey = keyDraft.trim()
-
-    // Suggestions & Bug Reports admin state
-    var categoryFilter by remember { mutableStateOf("All") }
-    var statusFilter by remember { mutableStateOf("All") }
-    var submissions by remember { mutableStateOf<List<AdminSubmission>>(emptyList()) }
-    var loadingSubmissions by remember { mutableStateOf(false) }
-    var submissionsError by remember { mutableStateOf<String?>(null) }
-    var busySubmissionId by remember { mutableStateOf<String?>(null) }
-    var pendingDelete by remember { mutableStateOf<AdminSubmission?>(null) }
-    var refreshNonce by remember { mutableIntStateOf(0) }
-    var latestLoadRequestId by remember { mutableIntStateOf(0) }
-
-    fun loadSubmissions() {
-        val requestId = ++latestLoadRequestId
-        val baseUrl = activeBaseUrl
-        val apiKey = activeKey
-        if (!baseUrl.startsWith("https://") || apiKey.isBlank()) {
-            loadingSubmissions = false
-            submissions = emptyList()
-            submissionsError = "Configure Supabase URL and publishable key above to view submissions."
-            return
-        }
-        if (sessionPasscode.isBlank()) {
-            loadingSubmissions = false
-            submissionsError = "Session locked. Re-unlock to load submissions."
-            return
-        }
-        loadingSubmissions = true
-        submissionsError = null
+    fun refreshAll() {
+        loadingFeedbacks = true
+        feedbacksError = null
         scope.launch {
-            val payload = JSONObject().apply {
-                put("p_passcode", sessionPasscode)
-                put("p_category", if (categoryFilter == "All") JSONObject.NULL else categoryFilter)
-                put("p_status", if (statusFilter == "All") JSONObject.NULL else statusFilter.lowercase())
+            BeatWaveFirestore.getAnnouncement().onSuccess { a ->
+                announcementEnabled = a.enabled
+                announcementTitle = a.title
+                announcementMessage = a.message
+                announcementVersion = a.version
             }
-            val result = postSupabaseRpc(baseUrl, apiKey, "admin_list_suggestions", payload)
-            if (requestId != latestLoadRequestId) return@launch
-            loadingSubmissions = false
-            result.onSuccess { raw ->
-                runCatching {
-                    val arr = JSONArray(raw)
-                    List(arr.length()) { i ->
-                        val obj = arr.getJSONObject(i)
-                        AdminSubmission(
-                            id = obj.optString("id"),
-                            category = obj.optString("category", "Other"),
-                            title = obj.optString("title", ""),
-                            details = obj.optString("details", ""),
-                            contact = obj.optNullableString("contact"),
-                            appVersion = obj.optNullableString("app_version"),
-                            status = obj.optString("status", "open").lowercase(),
-                            createdAt = obj.optString("created_at", ""),
-                        )
+            val pendingRes = BeatWaveFirestore.getPendingFeedbacks()
+            val acceptedRes = BeatWaveFirestore.getAcceptedFeedbacks()
+            loadingFeedbacks = false
+            pendingRes.onSuccess { pendingFeedbacks = it }
+                .onFailure { feedbacksError = it.message ?: "Failed to load pending feedbacks" }
+            acceptedRes.onSuccess { acceptedFeedbacks = it }
+                .onFailure { err ->
+                    if (feedbacksError == null) {
+                        feedbacksError = err.message ?: "Failed to load accepted feedbacks"
                     }
-                }.onSuccess { list ->
-                    submissions = list
-                    submissionsError = null
-                }.onFailure { err ->
-                    submissionsError = "Invalid server response: ${err.message?.take(80) ?: "parse error"}"
                 }
-            }.onFailure { err ->
-                submissionsError = err.message ?: "Failed to load submissions"
-            }
         }
     }
 
-    LaunchedEffect(unlocked, categoryFilter, statusFilter, refreshNonce) {
-        if (unlocked) {
-            loadSubmissions()
-        }
+    LaunchedEffect(unlocked) {
+        if (unlocked) refreshAll()
     }
 
-    pendingDelete?.let { item ->
+    confirmDeleteItem?.let { item ->
         AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("Delete submission?") },
+            onDismissRequest = { confirmDeleteItem = null },
+            title = { Text("Delete Feedback?") },
             text = {
-                Text("Remove \"${item.title}\" permanently? This cannot be undone.")
+                Text("Permanently delete the completed feedback from \"${item.name}\"? This cannot be undone.")
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pendingDelete = null
-                        busySubmissionId = item.id
+                        confirmDeleteItem = null
+                        busyId = item.id
                         scope.launch {
-                            val payload = JSONObject().apply {
-                                put("p_passcode", sessionPasscode)
-                                put("p_id", item.id)
-                            }
-                            val result = postSupabaseRpc(activeBaseUrl, activeKey, "admin_delete_suggestion", payload)
-                            busySubmissionId = null
-                            result.onSuccess { raw ->
-                                val deleted = raw.trim().equals("true", ignoreCase = true)
-                                submissions = submissions.filterNot { it.id == item.id }
-                                Toast.makeText(
-                                    context,
-                                    if (deleted) "Submission deleted" else "Submission was already deleted or not found",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }.onFailure { err ->
-                                Toast.makeText(
-                                    context,
-                                    "Delete failed: ${err.message?.take(80) ?: "unknown error"}",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
+                            BeatWaveFirestore.deleteAcceptedFeedback(item.id)
+                                .onSuccess {
+                                    acceptedFeedbacks = acceptedFeedbacks.filterNot { it.id == item.id }
+                                    Toast.makeText(context, "Feedback deleted", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        "Delete failed: ${err.message?.take(80) ?: "unknown error"}",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            busyId = null
                         }
                     },
                 ) {
-                    Text("Delete", color = Color(0xFFFF453A))
+                    Text("Delete", color = colors.systemRed)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
+                TextButton(onClick = { confirmDeleteItem = null }) {
                     Text("Cancel")
                 }
             },
         )
     }
 
-    val isLowRam = remember {
-        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice ?: false
-    }
-
     SettingsPage(
         navController = navController,
-        title = "Admin panel",
-        pageColor = AppTheme.colorScheme.background,
+        title = "Admin Panel",
+        pageColor = colors.systemGroupedBackground,
         horizontalPadding = 16.dp,
     ) {
-        // Backend connection block (publishable key only — never store secret service-role keys in APK)
+        // Section 1: Announcement
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 4.dp, bottom = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "BeatWave backend",
-                style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                color = AppTheme.colorScheme.onSurfaceVariant,
+                text = "ANNOUNCEMENT",
+                style = IosTheme.typography.footnote,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.secondaryLabel,
             )
             Text(
                 text = "Lock",
-                style = AppTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = AppTheme.colorScheme.primary,
+                style = IosTheme.typography.footnote,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.systemBlue,
                 modifier = Modifier.clickable {
-                    latestLoadRequestId++
-                    loadingSubmissions = false
-                    busySubmissionId = null
-                    pendingDelete = null
-                    sessionPasscode = ""
-                    submissions = emptyList()
-                    submissionsError = null
+                    pendingFeedbacks = emptyList()
+                    acceptedFeedbacks = emptyList()
+                    confirmDeleteItem = null
                     unlocked = false
                 },
             )
         }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(cardBg)
-                .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
+                .clip(groupShape)
+                .background(colors.secondarySystemGroupedBackground)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when (pingOk) {
-                                    true -> Color(0xFF34C759)
-                                    false -> Color(0xFFFF453A)
-                                    null -> AppTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                }
-                            )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "Show on App Open",
+                        style = IosTheme.typography.body,
+                        color = colors.label,
                     )
                     Text(
-                        text = pingStatus,
-                        style = AppTheme.typography.bodySmall,
-                        color = AppTheme.colorScheme.onSurfaceVariant,
+                        text = if (announcementVersion > 0) "Version $announcementVersion" else "Not published yet",
+                        style = IosTheme.typography.caption1,
+                        color = colors.secondaryLabel,
                     )
                 }
+                Switch(
+                    checked = announcementEnabled,
+                    onCheckedChange = { announcementEnabled = it },
+                )
+            }
+
+            HorizontalDivider(color = colors.separator, thickness = IosMetrics.SeparatorThickness)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = if (cloudSyncEnabled) "Sync on" else "Sync off",
-                    style = AppTheme.typography.labelMedium,
-                    color = AppTheme.colorScheme.onSurfaceVariant,
+                    text = "Title",
+                    style = IosTheme.typography.footnote,
+                    color = colors.secondaryLabel,
                 )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Supabase URL (HTTPS only)", style = AppTheme.typography.labelMedium, color = AppTheme.colorScheme.onSurfaceVariant)
                 BasicTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it },
+                    value = announcementTitle,
+                    onValueChange = { if (it.length <= 100) announcementTitle = it },
                     singleLine = true,
-                    textStyle = TextStyle(
-                        color = AppTheme.colorScheme.onSurface,
-                        fontSize = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(AppTheme.colorScheme.primary),
-                    decorationBox = { innerTextField ->
+                    textStyle = IosTheme.typography.body.copy(color = colors.label),
+                    cursorBrush = SolidColor(colors.systemBlue),
+                    decorationBox = { inner ->
                         Box {
-                            if (urlDraft.isEmpty()) {
+                            if (announcementTitle.isEmpty()) {
                                 Text(
-                                    text = "https://your-project.supabase.co",
-                                    style = TextStyle(
-                                        color = hintColor,
-                                        fontSize = 14.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    ),
+                                    text = "e.g. New Update Available",
+                                    style = IosTheme.typography.body,
+                                    color = colors.tertiaryLabel,
                                 )
                             }
-                            innerTextField()
+                            inner()
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(AppTheme.colorScheme.background)
-                        .border(0.75.dp, hairline, RoundedCornerShape(10.dp))
+                        .background(colors.tertiarySystemGroupedBackground)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Publishable key (public client key)", style = AppTheme.typography.labelMedium, color = AppTheme.colorScheme.onSurfaceVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Message",
+                    style = IosTheme.typography.footnote,
+                    color = colors.secondaryLabel,
+                )
                 BasicTextField(
-                    value = keyDraft,
-                    onValueChange = { keyDraft = it },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    textStyle = TextStyle(
-                        color = AppTheme.colorScheme.onSurface,
-                        fontSize = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(AppTheme.colorScheme.primary),
-                    decorationBox = { innerTextField ->
-                        Box {
-                            if (keyDraft.isEmpty()) {
+                    value = announcementMessage,
+                    onValueChange = { if (it.length <= 800) announcementMessage = it },
+                    textStyle = IosTheme.typography.body.copy(color = colors.label),
+                    cursorBrush = SolidColor(colors.systemBlue),
+                    decorationBox = { inner ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 84.dp),
+                        ) {
+                            if (announcementMessage.isEmpty()) {
                                 Text(
-                                    text = "Paste Supabase anon / publishable key",
-                                    style = TextStyle(
-                                        color = hintColor,
-                                        fontSize = 14.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    ),
+                                    text = "Announcement shown as a popup when users open BeatWave…",
+                                    style = IosTheme.typography.body,
+                                    color = colors.tertiaryLabel,
                                 )
                             }
-                            innerTextField()
+                            inner()
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(AppTheme.colorScheme.background)
-                        .border(0.75.dp, hairline, RoundedCornerShape(10.dp))
+                        .background(colors.tertiarySystemGroupedBackground)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (savingAnnouncement) colors.systemBlue.copy(alpha = 0.5f) else colors.systemBlue)
+                    .clickable(enabled = !savingAnnouncement) {
+                        if (announcementEnabled && announcementMessage.isBlank()) {
+                            Toast.makeText(context, "Enter an announcement message first", Toast.LENGTH_SHORT).show()
+                            return@clickable
+                        }
+                        savingAnnouncement = true
+                        scope.launch {
+                            BeatWaveFirestore.saveAnnouncement(
+                                enabled = announcementEnabled,
+                                title = announcementTitle,
+                                message = announcementMessage,
+                            ).onSuccess { saved ->
+                                announcementVersion = saved.version
+                                Toast.makeText(
+                                    context,
+                                    if (saved.enabled) "Announcement published (v${saved.version})" else "Announcement disabled",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    "Save failed: ${err.message?.take(80) ?: "unknown error"}",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                            savingAnnouncement = false
+                        }
+                    },
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AppTheme.colorScheme.onSurface)
-                        .clickable {
-                            val cleanUrl = urlDraft.trim().trimEnd('/')
-                            if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("https://")) {
-                                Toast.makeText(context, "HTTPS URL required", Toast.LENGTH_SHORT).show()
-                                return@clickable
-                            }
-                            onSupabaseUrlChange(cleanUrl)
-                            onSupabaseAnonKeyChange(keyDraft.trim())
-                            Toast.makeText(context, "Backend config saved", Toast.LENGTH_SHORT).show()
-                            refreshNonce++
-                        },
-                ) {
-                    Text(
-                        text = "Save",
-                        style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                        color = AppTheme.colorScheme.surface,
-                    )
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AppTheme.colorScheme.background)
-                        .border(0.75.dp, hairline, RoundedCornerShape(10.dp))
-                        .clickable(enabled = !pinging) {
-                            val baseUrl = urlDraft.trim().trimEnd('/')
-                            val key = keyDraft.trim()
-                            if (!baseUrl.startsWith("https://")) {
-                                pingOk = false
-                                pingStatus = "Enter a valid https:// URL"
-                                return@clickable
-                            }
-                            pinging = true
-                            pingStatus = "Checking..."
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val start = System.currentTimeMillis()
-                                        val conn = (URL("$baseUrl/rest/v1/").openConnection() as HttpURLConnection).apply {
-                                            requestMethod = "GET"
-                                            connectTimeout = 6000
-                                            readTimeout = 6000
-                                            useCaches = false
-                                            if (key.isNotBlank()) {
-                                                setRequestProperty("apikey", key)
-                                                setRequestProperty("Authorization", "Bearer $key")
-                                            }
-                                        }
-                                        try {
-                                            val code = conn.responseCode
-                                            code to (System.currentTimeMillis() - start)
-                                        } finally {
-                                            conn.disconnect()
-                                        }
-                                    }
-                                }
-                                pinging = false
-                                result.onSuccess { (code, ms) ->
-                                    pingOk = code in 200..299
-                                    pingStatus = "HTTP $code • ${ms} ms"
-                                }.onFailure { err ->
-                                    pingOk = false
-                                    pingStatus = err.message?.take(48) ?: "Connection failed"
-                                }
-                            }
-                        },
-                ) {
-                    Text(
-                        text = if (pinging) "Testing..." else "Test connection",
-                        style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                        color = AppTheme.colorScheme.onSurface,
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            ) {
-                Text("Enable cloud sync", style = AppTheme.typography.bodyMedium, color = AppTheme.colorScheme.onSurface)
-                Switch(checked = cloudSyncEnabled, onCheckedChange = onCloudSyncEnabledChange)
+                Text(
+                    text = if (savingAnnouncement) "Saving…" else "Save Announcement",
+                    style = IosTheme.typography.subhead,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                )
             }
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(26.dp))
 
-        // Suggestions & Bug Reports triage section
+        // Section 2: User Feedbacks (Pending & Accepted)
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 4.dp, bottom = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Suggestions & Bug Reports",
-                style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                color = AppTheme.colorScheme.onSurfaceVariant,
+                text = "USER FEEDBACKS",
+                style = IosTheme.typography.footnote,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.secondaryLabel,
             )
             Text(
-                text = if (loadingSubmissions) "Loading..." else "Refresh",
-                style = AppTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (loadingSubmissions) AppTheme.colorScheme.onSurfaceVariant else AppTheme.colorScheme.primary,
-                modifier = Modifier.clickable(enabled = !loadingSubmissions) { refreshNonce++ },
+                text = if (loadingFeedbacks) "Refreshing…" else "Refresh",
+                style = IosTheme.typography.footnote,
+                fontWeight = FontWeight.SemiBold,
+                color = if (loadingFeedbacks) colors.secondaryLabel else colors.systemBlue,
+                modifier = Modifier.clickable(enabled = !loadingFeedbacks) { refreshAll() },
             )
         }
 
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        // iOS segmented tab bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.systemFill)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CategoryFilters.forEach { cat ->
-                    FilterChipButton(
-                        label = cat,
-                        selected = categoryFilter == cat,
-                        hairline = hairline,
-                        onClick = { categoryFilter = cat },
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                StatusFilters.forEach { st ->
-                    FilterChipButton(
-                        label = st,
-                        selected = statusFilter == st,
-                        hairline = hairline,
-                        onClick = { statusFilter = st },
+            FeedbackTab.entries.forEach { tab ->
+                val selected = activeTab == tab
+                val count = if (tab == FeedbackTab.PENDING) pendingFeedbacks.size else acceptedFeedbacks.size
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) colors.secondarySystemGroupedBackground else Color.Transparent)
+                        .clickable { activeTab = tab },
+                ) {
+                    Text(
+                        text = "${tab.label} ($count)",
+                        style = IosTheme.typography.footnote,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) colors.label else colors.secondaryLabel,
                     )
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
-        when {
-            submissionsError != null -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cardBg)
-                        .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
-                        .padding(16.dp),
-                ) {
-                    Text(
-                        text = submissionsError.orEmpty(),
-                        style = AppTheme.typography.bodySmall,
-                        color = Color(0xFFFF453A),
-                    )
-                }
+        if (feedbacksError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(groupShape)
+                    .background(colors.secondarySystemGroupedBackground)
+                    .padding(16.dp),
+            ) {
+                Text(
+                    text = feedbacksError.orEmpty(),
+                    style = IosTheme.typography.footnote,
+                    color = colors.systemRed,
+                )
             }
-            loadingSubmissions && submissions.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cardBg)
-                        .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
-                        .padding(16.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Loading submissions...",
-                        style = AppTheme.typography.bodySmall,
-                        color = AppTheme.colorScheme.onSurfaceVariant,
+            Spacer(Modifier.height(12.dp))
+        }
+
+        when (activeTab) {
+            FeedbackTab.PENDING -> {
+                if (pendingFeedbacks.isEmpty()) {
+                    EmptyFeedbackCard(
+                        text = if (loadingFeedbacks) "Loading pending feedbacks…" else "No pending feedbacks.",
                     )
-                }
-            }
-            submissions.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cardBg)
-                        .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
-                        .padding(16.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "No submissions match the current filters.",
-                        style = AppTheme.typography.bodySmall,
-                        color = AppTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            else -> {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    submissions.forEach { item ->
-                        val isBusy = busySubmissionId == item.id
-                        SubmissionCard(
-                            item = item,
-                            cardBg = cardBg,
-                            hairline = hairline,
-                            busy = isBusy,
-                            onStatusChange = { newStatus ->
-                                if (newStatus == item.status || isBusy) return@SubmissionCard
-                                busySubmissionId = item.id
-                                scope.launch {
-                                    val payload = JSONObject().apply {
-                                        put("p_passcode", sessionPasscode)
-                                        put("p_id", item.id)
-                                        put("p_status", newStatus)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        pendingFeedbacks.forEach { item ->
+                            val isBusy = busyId == item.id
+                            PendingFeedbackCard(
+                                item = item,
+                                busy = isBusy,
+                                onAccept = {
+                                    busyId = item.id
+                                    scope.launch {
+                                        BeatWaveFirestore.acceptFeedback(item)
+                                            .onSuccess {
+                                                pendingFeedbacks = pendingFeedbacks.filterNot { it.id == item.id }
+                                                acceptedFeedbacks = listOf(
+                                                    BeatWaveFirestore.AcceptedFeedback(
+                                                        id = item.id,
+                                                        name = item.name,
+                                                        feedback = item.feedback,
+                                                        appVersion = item.appVersion,
+                                                        createdAt = item.createdAt,
+                                                        acceptedAt = Timestamp.now(),
+                                                        completed = false,
+                                                        completedAt = null,
+                                                    ),
+                                                ) + acceptedFeedbacks
+                                                Toast.makeText(context, "Moved to Accepted Feedbacks", Toast.LENGTH_SHORT).show()
+                                            }
+                                            .onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Accept failed: ${err.message?.take(80) ?: "unknown error"}",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                        busyId = null
                                     }
-                                    val result = postSupabaseRpc(activeBaseUrl, activeKey, "admin_update_suggestion_status", payload)
-                                    busySubmissionId = null
-                                    result.onSuccess { raw ->
-                                        val updated = raw.trim().equals("true", ignoreCase = true)
-                                        if (!updated) {
-                                            submissions = submissions.filterNot { it.id == item.id }
-                                            Toast.makeText(
-                                                context,
-                                                "Submission no longer exists",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                            return@onSuccess
-                                        }
-                                        submissions = submissions.map {
-                                            if (it.id == item.id) it.copy(status = newStatus) else it
-                                        }
-                                        if (statusFilter != "All" && statusFilter.lowercase() != newStatus) {
-                                            submissions = submissions.filterNot { it.id == item.id }
-                                        }
-                                        Toast.makeText(
-                                            context,
-                                            "Marked as ${newStatus.replaceFirstChar { it.uppercase() }}",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }.onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            "Status update failed: ${err.message?.take(80) ?: "unknown error"}",
-                                            Toast.LENGTH_LONG,
-                                        ).show()
+                                },
+                                onDecline = {
+                                    busyId = item.id
+                                    scope.launch {
+                                        BeatWaveFirestore.declineFeedback(item.id)
+                                            .onSuccess {
+                                                pendingFeedbacks = pendingFeedbacks.filterNot { it.id == item.id }
+                                                Toast.makeText(context, "Feedback declined and deleted", Toast.LENGTH_SHORT).show()
+                                            }
+                                            .onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Decline failed: ${err.message?.take(80) ?: "unknown error"}",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                        busyId = null
                                     }
-                                }
-                            },
-                            onDeleteClick = { pendingDelete = item },
-                        )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            FeedbackTab.ACCEPTED -> {
+                if (acceptedFeedbacks.isEmpty()) {
+                    EmptyFeedbackCard(
+                        text = if (loadingFeedbacks) "Loading accepted feedbacks…" else "No accepted feedbacks yet.",
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        acceptedFeedbacks.forEach { item ->
+                            val isBusy = busyId == item.id
+                            AcceptedFeedbackCard(
+                                item = item,
+                                busy = isBusy,
+                                onToggleCompleted = { nextCompleted ->
+                                    busyId = item.id
+                                    scope.launch {
+                                        BeatWaveFirestore.setAcceptedFeedbackCompleted(item.id, nextCompleted)
+                                            .onSuccess {
+                                                acceptedFeedbacks = acceptedFeedbacks.map {
+                                                    if (it.id == item.id) {
+                                                        it.copy(
+                                                            completed = nextCompleted,
+                                                            completedAt = if (nextCompleted) Timestamp.now() else null,
+                                                        )
+                                                    } else {
+                                                        it
+                                                    }
+                                                }
+                                            }
+                                            .onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Update failed: ${err.message?.take(80) ?: "unknown error"}",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                        busyId = null
+                                    }
+                                },
+                                onDeleteClick = { confirmDeleteItem = item },
+                            )
+                        }
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(24.dp))
-
-        // Diagnostics table
-        Text(
-            text = "Diagnostics",
-            style = AppTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-            color = AppTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-        )
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(cardBg)
-                .border(0.75.dp, hairline, RoundedCornerShape(14.dp)),
-        ) {
-            val rows = listOf(
-                "Version" to "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                "Package" to context.packageName,
-                "Android API" to "${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})",
-                "Device" to "${Build.MANUFACTURER} ${Build.MODEL}",
-                "ABI" to Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
-                "RAM tier" to if (isLowRam) "Low RAM" else "Standard",
-                "Glass live blur" to if (isGlassSupported()) "Supported" else "Lite fallback",
-                "Glass mode" to glassMode.name.lowercase().replaceFirstChar { it.uppercase() },
-            )
-            rows.forEachIndexed { index, (label, value) ->
-                if (index > 0) {
-                    Box(Modifier.fillMaxWidth().height(0.75.dp).background(hairline))
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(label, style = AppTheme.typography.bodyMedium, color = AppTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        value,
-                        style = AppTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = AppTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(24.dp))
-
-        IosSettingsGroup(
-            title = "Actions",
-            items = listOf(
-                IosSettingsItem(
-                    icon = painterResource(R.drawable.info),
-                    title = { Text("Feedback & Suggestions") },
-                    onClick = { navController.navigate("settings/suggestions") },
-                ),
-                IosSettingsItem(
-                    icon = painterResource(R.drawable.history),
-                    title = { Text("Open BeatWave Wrapped") },
-                    onClick = { navController.navigate("wrapped") },
-                ),
-                IosSettingsItem(
-                    icon = painterResource(R.drawable.restore),
-                    title = { Text("Sync & Backup") },
-                    onClick = { navController.navigate("settings/backup_restore") },
-                ),
-                IosSettingsItem(
-                    icon = painterResource(R.drawable.bug_report),
-                    title = { Text("Clear playback logs") },
-                    onClick = {
-                        PlaybackLogManager.clearLogs()
-                        Toast.makeText(context, "Playback logs cleared", Toast.LENGTH_SHORT).show()
-                    },
-                ),
-            ),
-        )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(28.dp))
     }
 }
 
 @Composable
-private fun FilterChipButton(
-    label: String,
-    selected: Boolean,
-    hairline: Color,
-    onClick: () -> Unit,
-) {
+private fun EmptyFeedbackCard(text: String) {
+    val colors = IosTheme.colors
     Box(
-        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (selected) AppTheme.colorScheme.onSurface else AppTheme.colorScheme.background)
-            .border(0.75.dp, hairline, RoundedCornerShape(9.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .fillMaxWidth()
+            .clip(ContinuousRoundedRectangle(IosMetrics.GroupedCornerRadius))
+            .background(colors.secondarySystemGroupedBackground)
+            .padding(20.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = AppTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            color = if (selected) AppTheme.colorScheme.surface else AppTheme.colorScheme.onSurface,
-        )
+        Text(text = text, style = IosTheme.typography.subhead, color = colors.secondaryLabel)
     }
 }
 
 @Composable
-private fun SubmissionCard(
-    item: AdminSubmission,
-    cardBg: Color,
-    hairline: Color,
+private fun PendingFeedbackCard(
+    item: BeatWaveFirestore.PendingFeedback,
     busy: Boolean,
-    onStatusChange: (String) -> Unit,
-    onDeleteClick: () -> Unit,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
 ) {
-    val statusColor = when (item.status) {
-        "resolved" -> Color(0xFF34C759)
-        "reviewed" -> Color(0xFFFF9F0A)
-        else -> Color(0xFF0A84FF)
-    }
-    val categoryColor = when (item.category.lowercase()) {
-        "bug" -> Color(0xFFFF453A)
-        "feature" -> Color(0xFF30D158)
-        "design" -> Color(0xFFBF5AF2)
-        else -> AppTheme.colorScheme.onSurfaceVariant
-    }
-
+    val colors = IosTheme.colors
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(cardBg)
-            .border(0.75.dp, hairline, RoundedCornerShape(14.dp))
-            .padding(14.dp),
+            .clip(ContinuousRoundedRectangle(IosMetrics.GroupedCornerRadius))
+            .background(colors.secondarySystemGroupedBackground)
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -1014,104 +736,209 @@ private fun SubmissionCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Text(
+                text = item.name,
+                style = IosTheme.typography.headline,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.label,
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.systemOrange.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
-                BadgePill(text = item.category, color = categoryColor)
-                BadgePill(
-                    text = item.status.replaceFirstChar { it.uppercase() },
-                    color = statusColor,
+                Text(
+                    text = "Pending",
+                    style = IosTheme.typography.caption2,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.systemOrange,
                 )
             }
-            Text(
-                text = "Delete",
-                style = AppTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                color = if (busy) AppTheme.colorScheme.onSurfaceVariant else Color(0xFFFF453A),
-                modifier = Modifier.clickable(enabled = !busy, onClick = onDeleteClick),
-            )
         }
 
         Text(
-            text = item.title,
-            style = AppTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = AppTheme.colorScheme.onSurface,
+            text = item.feedback,
+            style = IosTheme.typography.body,
+            color = colors.label,
         )
 
-        Text(
-            text = item.details,
-            style = AppTheme.typography.bodySmall,
-            color = AppTheme.colorScheme.onSurfaceVariant,
-        )
-
-        if (!item.contact.isNullOrBlank()) {
-            Text(
-                text = "Contact: ${item.contact}",
-                style = AppTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                color = AppTheme.colorScheme.onSurfaceVariant,
-            )
+        val meta = buildList {
+            if (item.appVersion.isNotBlank()) add("v${item.appVersion}")
+            formatTimestamp(item.createdAt).takeIf { it.isNotBlank() }?.let(::add)
         }
-
-        val metaParts = buildList {
-            if (!item.appVersion.isNullOrBlank()) add("v${item.appVersion}")
-            if (item.createdAt.isNotBlank()) add(formatIsoTimestamp(item.createdAt))
-        }
-        if (metaParts.isNotEmpty()) {
+        if (meta.isNotEmpty()) {
             Text(
-                text = metaParts.joinToString(" • "),
-                style = AppTheme.typography.labelSmall,
-                color = AppTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                text = meta.joinToString(" • "),
+                style = IosTheme.typography.caption1,
+                color = colors.secondaryLabel,
             )
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            StatusValues.forEach { st ->
-                val selected = item.status == st
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(30.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(
-                            if (selected) statusColor.copy(alpha = 0.2f)
-                            else AppTheme.colorScheme.background
-                        )
-                        .border(
-                            0.75.dp,
-                            if (selected) statusColor.copy(alpha = 0.6f) else hairline,
-                            RoundedCornerShape(8.dp),
-                        )
-                        .clickable(enabled = !busy && !selected) { onStatusChange(st) },
-                ) {
-                    Text(
-                        text = st.replaceFirstChar { it.uppercase() },
-                        style = AppTheme.typography.labelSmall.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = if (selected) statusColor else AppTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.systemRed.copy(alpha = 0.14f))
+                    .clickable(enabled = !busy, onClick = onDecline),
+            ) {
+                Text(
+                    text = "Decline",
+                    style = IosTheme.typography.subhead,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.systemRed,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.systemGreen.copy(alpha = 0.16f))
+                    .clickable(enabled = !busy, onClick = onAccept),
+            ) {
+                Text(
+                    text = "Accept",
+                    style = IosTheme.typography.subhead,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.systemGreen,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun BadgePill(text: String, color: Color) {
-    Box(
+private fun AcceptedFeedbackCard(
+    item: BeatWaveFirestore.AcceptedFeedback,
+    busy: Boolean,
+    onToggleCompleted: (Boolean) -> Unit,
+    onDeleteClick: () -> Unit,
+) {
+    val colors = IosTheme.colors
+    val statusColor = if (item.completed) colors.systemGreen else colors.systemBlue
+
+    Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(color.copy(alpha = 0.16f))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .fillMaxWidth()
+            .clip(ContinuousRoundedRectangle(IosMetrics.GroupedCornerRadius))
+            .background(colors.secondarySystemGroupedBackground)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = item.name,
+                style = IosTheme.typography.headline,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.label,
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(statusColor.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = if (item.completed) "Completed" else "Accepted",
+                    style = IosTheme.typography.caption2,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                )
+            }
+        }
+
         Text(
-            text = text,
-            style = AppTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = color,
+            text = item.feedback,
+            style = IosTheme.typography.body,
+            color = colors.label,
         )
+
+        val meta = buildList {
+            if (item.appVersion.isNotBlank()) add("v${item.appVersion}")
+            formatTimestamp(item.acceptedAt ?: item.createdAt).takeIf { it.isNotBlank() }?.let(::add)
+        }
+        if (meta.isNotEmpty()) {
+            Text(
+                text = meta.joinToString(" • "),
+                style = IosTheme.typography.caption1,
+                color = colors.secondaryLabel,
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // Check/uncheck completed toggle
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (item.completed) colors.systemGreen.copy(alpha = 0.16f)
+                        else colors.tertiarySystemGroupedBackground,
+                    )
+                    .border(
+                        0.75.dp,
+                        if (item.completed) colors.systemGreen.copy(alpha = 0.5f) else colors.separator,
+                        RoundedCornerShape(9.dp),
+                    )
+                    .clickable(enabled = !busy) { onToggleCompleted(!item.completed) }
+                    .padding(horizontal = 12.dp),
+            ) {
+                SymbolIcon(
+                    symbol = sf(if (item.completed) "checkmark.circle.fill" else "circle"),
+                    contentDescription = null,
+                    size = 18.dp,
+                    tint = if (item.completed) colors.systemGreen else colors.secondaryLabel,
+                )
+                Text(
+                    text = if (item.completed) "Completed" else "Mark Completed",
+                    style = IosTheme.typography.subhead,
+                    fontWeight = FontWeight.Medium,
+                    color = if (item.completed) colors.systemGreen else colors.label,
+                )
+            }
+
+            // Delete button appears once checked as completed (opens confirmation dialog).
+            if (item.completed) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(colors.systemRed.copy(alpha = 0.14f))
+                        .clickable(enabled = !busy, onClick = onDeleteClick)
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Text(
+                        text = "Delete",
+                        style = IosTheme.typography.subhead,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.systemRed,
+                    )
+                }
+            }
+        }
     }
 }

@@ -20,6 +20,7 @@ val IsFirstRunKey = booleanPreferencesKey("isFirstRun")
 /** Set once, the first time the app ever runs — gates the donation prompt on "used for
  *  a while" rather than showing it to a brand new install. */
 val FirstLaunchTimestampKey = longPreferencesKey("firstLaunchTimestamp")
+val LastSeenAnnouncementVersionKey = longPreferencesKey("lastSeenAnnouncementVersion")
 val DonationPromptLastShownKey = longPreferencesKey("donationPromptLastShown")
 val DonationPromptDismissedKey = booleanPreferencesKey("donationPromptDismissed")
 val AppIconKey = stringPreferencesKey("appIcon")

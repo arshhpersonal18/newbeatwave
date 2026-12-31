@@ -62,6 +62,7 @@ val appVersionName = "$appVersionMajor.$appVersionMinor.$appVersionPatch"
 
 plugins {
     id("com.android.application")
+    id("com.google.gms.google-services")
     alias(libs.plugins.kotlin.ksp)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
@@ -99,26 +100,6 @@ android {
 
         buildConfigField("String", "LASTFM_API_KEY", "\"${escapeBuildConfigString(lastFmKey)}\"")
         buildConfigField("String", "LASTFM_SECRET", "\"${escapeBuildConfigString(lastFmSecret)}\"")
-
-        // Supabase backend public client config ONLY (never embed SUPABASE_SECRET_KEY in APK)
-        val supabaseUrl = resolveConfigValue("SUPABASE_URL")
-        val supabasePublishableKey = resolveConfigValue("SUPABASE_PUBLISHABLE_KEY")
-        val supabaseJwksUrl = resolveConfigValue("SUPABASE_JWKS_URL")
-        buildConfigField("String", "SUPABASE_URL", "\"${escapeBuildConfigString(supabaseUrl)}\"")
-        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"${escapeBuildConfigString(supabasePublishableKey)}\"")
-        buildConfigField("String", "SUPABASE_JWKS_URL", "\"${escapeBuildConfigString(supabaseJwksUrl)}\"")
-
-        // Admin panel salted SHA-256 hash derived at build time; blank when unset so empty passwords never unlock
-        val adminPasswordSalt = "bw_admin_v1_salt:"
-        val rawAdminPassword = resolveConfigValue("ADMIN_PASSWORD")
-        val adminPasswordHash = if (rawAdminPassword.isBlank()) {
-            ""
-        } else {
-            MessageDigest.getInstance("SHA-256")
-                .digest((adminPasswordSalt + rawAdminPassword).toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-        }
-        buildConfigField("String", "ADMIN_PASSWORD_HASH", "\"${escapeBuildConfigString(adminPasswordHash)}\"")
 
         val isNightly = project.hasProperty("nightly") && project.property("nightly") == "true"
         buildConfigField("Boolean", "IS_NIGHTLY", isNightly.toString())
@@ -463,6 +444,12 @@ dependencies {
 
     // Smart analysis ONNX models (Beat This + Open-Unmix vocal separator)
     implementation(libs.onnxruntime)
+
+    // Firebase (configured via app/google-services.json, gitignored)
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
+    implementation("com.google.firebase:firebase-analytics")
+    implementation("com.google.firebase:firebase-firestore")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
 
     testImplementation(libs.junit)
     testImplementation(libs.koin.test)
