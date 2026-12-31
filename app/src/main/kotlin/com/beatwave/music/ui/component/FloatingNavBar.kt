@@ -248,7 +248,7 @@ private fun AppFloatingNavBarChrome(
     }
     val tabBarContentModifier = if (useGlass) {
         Modifier.liquidGlass(
-            config = glassConfig,
+            config = glassConfig.copy(style = GlassStyle.BLUR),
             shape = NavBarShape,
             highlightAlpha = navHighlightAlpha,
             frozen = combinedBackdropFrozen,

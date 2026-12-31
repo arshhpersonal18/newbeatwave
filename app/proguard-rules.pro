@@ -192,3 +192,9 @@
 # smbj / mbassador reference desktop-only javax.el and Kerberos (GSS) classes that Android does not ship.
 -dontwarn javax.el.**
 -dontwarn org.ietf.jgss.**
+
+# InnerTube & Firestore models: keep intact under R8 so online songs and Firestore docs load in release builds.
+-keep class com.music.innertube.** { *; }
+-keepclassmembers class com.music.innertube.** { *; }
+-keep class com.beatwave.music.data.BeatWaveFirestore** { *; }
+-keepclassmembers class com.beatwave.music.data.BeatWaveFirestore** { *; }

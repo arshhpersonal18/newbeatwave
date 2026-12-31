@@ -319,21 +319,39 @@ internal fun FigmaTopPickCard(
                     ambientColor = Color.Black.copy(alpha = 0.16f),
                     spotColor = Color.Black.copy(alpha = 0.16f),
                 )
-                .clip(shape),
+                .clip(shape)
+                .background(IosTheme.colors.secondarySystemGroupedBackground),
         ) {
-            AsyncImage(
-                model = request,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .sharedArtworkSource(artworkKey, thumbnail)
-                    .size(242.dp),
-            )
+            if (thumbnail.isNullOrBlank()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(242.dp)
+                        .background(IosTheme.colors.tertiarySystemGroupedBackground),
+                ) {
+                    SymbolIcon(
+                        symbol = sf("music.note"),
+                        contentDescription = null,
+                        size = 56.dp,
+                        tint = IosTheme.colors.tertiaryLabel,
+                    )
+                }
+            } else {
+                AsyncImage(
+                    model = request,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .sharedArtworkSource(artworkKey, thumbnail)
+                        .size(242.dp),
+                )
+            }
             Box(
                 Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .height(81.dp),
+                    .height(81.dp)
+                    .background(Color.Black.copy(alpha = 0.28f)),
             ) {
                 ArtworkBlurMesh(
                     model = thumbnail,
