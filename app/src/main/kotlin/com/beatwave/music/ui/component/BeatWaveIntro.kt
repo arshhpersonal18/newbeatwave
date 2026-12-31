@@ -7,11 +7,8 @@ package com.beatwave.music.ui.component
 
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -47,38 +44,82 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.beatwave.music.ui.ios.compat.Text
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.sin
 
-/** Symmetric 9-bar target heights matching the BeatWave glass waveform logo. */
+/** Exact symmetric 9-bar silhouette matching the BeatWave glass waveform logo. */
 private val LogoBarHeights = floatArrayOf(
-    0.09f, // 1: dot
-    0.22f, // 2: short
-    0.44f, // 3: medium
-    0.72f, // 4: tall
-    1.00f, // 5: center peak
-    0.72f, // 6: tall
-    0.44f, // 7: medium
-    0.22f, // 8: short
-    0.09f, // 9: dot
+    0.09f, // 0: outer dot
+    0.22f, // 1: short
+    0.44f, // 2: medium
+    0.72f, // 3: tall
+    1.00f, // 4: center peak
+    0.72f, // 5: tall
+    0.44f, // 6: medium
+    0.22f, // 7: short
+    0.09f, // 8: outer dot
 )
 
-/** Depth factor per bar (center bar sits closest to the camera, outer dots recess slightly). */
+/** Z-depth weight per bar: center sits closest to camera, outer dots recess into studio space. */
 private val LogoBarDepth = floatArrayOf(
-    0.25f, 0.45f, 0.65f, 0.85f, 1.00f, 0.85f, 0.65f, 0.45f, 0.25f,
+    0.24f, 0.44f, 0.66f, 0.86f, 1.00f, 0.86f, 0.66f, 0.44f, 0.24f,
 )
+
+/** Subtle per-bar harmonic frequency multipliers for organic, non-mechanical motion. */
+private val BarFreqMult = floatArrayOf(
+    0.82f, 0.96f, 1.12f, 1.04f, 0.88f, 1.04f, 1.12f, 0.96f, 0.82f,
+)
+
+/** Symmetric painter's order (outermost recessed bars first, center peak last). Zero allocation per frame. */
+private val BarDrawOrder = intArrayOf(0, 8, 1, 7, 2, 6, 3, 5, 4)
+
+/** Timeline durations (ms). */
+private const val EntranceDurationMs = 2150
+private const val ExitDurationMs = 380
+
+/** Refined Apple-like deceleration curve for deliberate, expensive camera motion. */
+private val StudioDecelEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+private val ExitEasing = CubicBezierEasing(0.32f, 0f, 0.16f, 1f)
+
+/** Pre-allocated monochrome studio chrome palette stops (zero list allocation per draw frame). */
+private val CoreDarkColor = Color(0xFF21252C)
+private val CoreMidColor = Color(0xFF6B7380)
+private val CoreLightColor = Color(0xFFBDC5D2)
+private val RimWhiteColor = Color(0xFFF6F9FF)
+private val RimSilverColor = Color(0xFFC6CEDB)
+private val RimCoolTint = Color(0xFFD6E2F5)
+private val AmbientBlueWhite = Color(0xFFDCE6F7)
+private val AmbientSlate = Color(0xFF8E9BB0)
+private val ReflectionBaseColor = Color(0xFFD5DFEE)
+private val WordmarkShadowColor = Color(0xFF9AAEC9)
+
+/** Fast smoothstep clamped to [0, 1]. */
+private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+    val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
 
 /**
- * BeatWave cold-start 3D 9-bar logo animation:
- * Enters with a 3D perspective camera tilt, extrudes each liquid-chrome glass capsule with
- * cylindrical shading, extruded side bevels, specular end caps, ambient studio floor reflection,
- * and a sweeping light band before locking front-on and fading into the app.
+ * Controlled damped-spring curve producing a refined single micro-overshoot (~6%)
+ * with smooth physical settling and zero floaty bounce.
+ */
+private fun refinedSpring(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    if (x == 0f || x == 1f) return x
+    return 1f - exp(-6.2f * x) * cos(7.8f * x)
+}
+
+/**
+ * BeatWave flagship cold-start 3D 9-bar logo animation.
  *
- * Tap anywhere to skip. Skipped outright when system animator scale is 0 (reduced motion).
+ * Driven by a single unified master timeline [timelineMs] and an interruptible [exitAnim]
+ * for deterministic choreography, minimal coroutine overhead, and smooth 60/90/120 FPS rendering.
+ *
+ * Tap anywhere to skip immediately. Respects system reduced-motion accessibility settings.
  */
 @Composable
 fun BeatWaveIntro(onFinished: () -> Unit) {
@@ -93,6 +134,8 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
     }
 
     var dismissed by remember { mutableStateOf(false) }
+    var exiting by remember { mutableStateOf(false) }
+
     val safeDismiss = remember {
         {
             if (!dismissed) {
@@ -102,144 +145,55 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
         }
     }
 
-    var isVisible by remember { mutableStateOf(true) }
+    // Unified master timeline (0..1) + independent exit transition (0..1).
+    val timeline = remember { Animatable(0f) }
+    val exitProgress = remember { Animatable(0f) }
 
-    val barProgress = remember { Array(LogoBarHeights.size) { Animatable(0f) } }
-    val pulsePhase = remember { Animatable(0f) }
-    val glowStrength = remember { Animatable(0f) }
-    val shimmerPosition = remember { Animatable(-0.6f) }
-    val cameraTiltX = remember { Animatable(24f) }
-    val cameraTiltY = remember { Animatable(-20f) }
-    val emblemScale = remember { Animatable(0.82f) }
-    val wordmarkAlpha = remember { Animatable(0f) }
-    val wordmarkOffset = remember { Animatable(18f) }
-    val wordmarkTracking = remember { Animatable(12f) }
-
+    // Drives the seamless timeline from entrance -> settle -> cohesive exit.
     LaunchedEffect(Unit) {
         if (reducedMotion) {
             safeDismiss()
             return@LaunchedEffect
         }
+        timeline.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = EntranceDurationMs, easing = LinearEasing),
+        )
+        exiting = true
+    }
 
-        // 3D camera swoop into front-on lock.
-        launch {
-            cameraTiltX.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
-            )
-        }
-        launch {
-            cameraTiltY.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
-            )
-        }
-        launch {
-            emblemScale.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioLowBouncy,
-                    stiffness = Spring.StiffnessLow,
-                ),
-            )
-        }
-
-        // Ambient studio glow ramps up smoothly behind the 3D bars.
-        launch {
-            glowStrength.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
-            )
-        }
-
-        // Symmetric wave entrance from the center bar (index 4) outward to 0 and 8.
-        val center = LogoBarHeights.size / 2
-        for (i in LogoBarHeights.indices) {
-            val dist = abs(i - center)
-            launch {
-                delay(dist * 70L)
-                barProgress[i].animateTo(
-                    targetValue = 1f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                )
-            }
-        }
-
-        // Continuous subtle equalizer wave while the logo holds on screen.
-        launch {
-            pulsePhase.animateTo(
-                targetValue = (2.6f * PI).toFloat(),
-                animationSpec = tween(durationMillis = 2050, easing = LinearEasing),
-            )
-        }
-
-        // Specular liquid-chrome light sweep across all 9 3D cylinders.
-        launch {
-            delay(380L)
-            shimmerPosition.animateTo(
-                targetValue = 1.65f,
-                animationSpec = tween(durationMillis = 1050, easing = FastOutSlowInEasing),
-            )
-        }
-
-        // Reveal wordmark with tracking settle and slight depth rise.
-        launch {
-            delay(540L)
-            launch {
-                wordmarkAlpha.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = 560, easing = FastOutSlowInEasing),
-                )
-            }
-            launch {
-                wordmarkOffset.animateTo(
-                    targetValue = 0f,
-                    animationSpec = tween(durationMillis = 560, easing = FastOutSlowInEasing),
-                )
-            }
-            launch {
-                wordmarkTracking.animateTo(
-                    targetValue = 7f,
-                    animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing),
-                )
-            }
-        }
-
-        delay(2050L)
-        isVisible = false
+    // Handles both natural completion and immediate tap-to-skip cleanly once.
+    LaunchedEffect(exiting) {
+        if (!exiting) return@LaunchedEffect
+        exitProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = ExitDurationMs, easing = ExitEasing),
+        )
+        safeDismiss()
     }
 
     if (reducedMotion) return
 
-    val overlayAlpha by animateFloatAsState(
-        targetValue = if (isVisible) 1f else 0f,
-        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
-        label = "beatwaveIntroAlpha",
-        finishedListener = { if (!isVisible) safeDismiss() },
-    )
-    val overlayScale by animateFloatAsState(
-        targetValue = if (isVisible) 1f else 1.12f,
-        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
-        label = "beatwaveIntroScale",
-    )
+    // Pre-allocated color buffers mutated in-place only on the UI draw thread? No: avoid mutation
+    // across threads by using crisp multi-pass Canvas drawing with minimal object churn.
+    val studioBackdropAlpha: Float
+    run {
+        val e = exitProgress.value
+        studioBackdropAlpha = (1f - e.pow(1.45f)).coerceIn(0f, 1f)
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer {
-                alpha = overlayAlpha
-                scaleX = overlayScale
-                scaleY = overlayScale
+                alpha = studioBackdropAlpha
             }
             .background(Color.Black)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) {
-                isVisible = false
+                if (!exiting) exiting = true
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -247,139 +201,208 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.graphicsLayer {
-                val subtleFloat = sin(pulsePhase.value * 0.9f)
-                rotationX = cameraTiltX.value + subtleFloat * 2.2f
-                rotationY = cameraTiltY.value + cos(pulsePhase.value * 0.65f) * 3.0f
-                scaleX = emblemScale.value
-                scaleY = emblemScale.value
-                cameraDistance = 12f * density
+                val t = timeline.value
+                val e = exitProgress.value
+
+                // Deliberate studio camera swoop settling into dead-center front-on lock.
+                val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
+                val driftWeight = smoothstep(0.35f, 0.75f, t) * (1f - e)
+                val breathPhase = t * 2f * PI.toFloat()
+
+                val baseTiltX = 22f * (1f - camT)
+                val baseTiltY = -18f * (1f - camT)
+                val driftX = sin(breathPhase * 0.9f) * 1.6f * driftWeight
+                val driftY = cos(breathPhase * 0.7f) * 2.2f * driftWeight
+
+                rotationX = baseTiltX + driftX - e * 7f
+                rotationY = baseTiltY + driftY
+
+                // Subtle physical approach on entrance, pulled cleanly toward viewer on exit.
+                val enterScale = 0.84f + 0.16f * camT
+                val exitScale = 1f + e * 0.22f
+                scaleX = enterScale * exitScale
+                scaleY = enterScale * exitScale
+
+                alpha = (1f - smoothstep(0.18f, 0.96f, e)).coerceIn(0f, 1f)
+                cameraDistance = 13.5f * density
             },
         ) {
-            Canvas(modifier = Modifier.size(width = 240.dp, height = 228.dp)) {
+            Canvas(modifier = Modifier.size(width = 248.dp, height = 236.dp)) {
+                val t = timeline.value
+                val e = exitProgress.value
+                val visibility = (1f - e).coerceIn(0f, 1f)
+
                 val barCount = LogoBarHeights.size
                 val barWidth = size.width * 0.068f
                 val gap = (size.width - barWidth * barCount) / (barCount - 1)
                 val mainRegionHeight = size.height * 0.72f
                 val maxBarHeight = mainRegionHeight * 0.90f
                 val centerY = mainRegionHeight * 0.50f
-                val floorY = mainRegionHeight * 1.03f
+                val floorY = mainRegionHeight * 1.035f
                 val centerIdx = barCount / 2
-                val phase = pulsePhase.value
-                val glow = glowStrength.value
-                val shimmerX = shimmerPosition.value * size.width
-                val tiltFactorY = (cameraTiltY.value / 20f).coerceIn(-1f, 1f)
-                val tiltFactorX = (cameraTiltX.value / 24f).coerceIn(-1f, 1f)
 
-                // Deep ambient radial studio backdrop glow with subtle cool silver-blue core.
-                if (glow > 0f) {
+                val camT = StudioDecelEasing.transform((t / 0.68f).coerceIn(0f, 1f))
+                val glowRamp = smoothstep(0.0f, 0.42f, t) * (1f - smoothstep(0.0f, 0.75f, e))
+                val breathPhase = t * 2.4f * PI.toFloat()
+                val eqWeight = smoothstep(0.28f, 0.62f, t) * visibility
+
+                // Coherent virtual camera tilt factors drive dynamic extrusion and lighting response.
+                val tiltFactorY = (-(1f - camT) * 0.9f + cos(breathPhase * 0.65f) * 0.08f * eqWeight).coerceIn(-1f, 1f)
+                val tiltFactorX = ((1f - camT) * 0.9f + sin(breathPhase * 0.85f) * 0.06f * eqWeight).coerceIn(-1f, 1f)
+
+                // Signature travelling light sweep: single controlled core with smooth falloff.
+                val sweepRaw = ((t - 0.16f) / 0.58f).coerceIn(0f, 1f)
+                val sweepEase = StudioDecelEasing.transform(sweepRaw)
+                val sweepActive = t in 0.14f..0.82f
+                val sweepX = (-0.38f + sweepEase * 1.76f) * size.width
+                val sweepEnvelope = if (sweepActive) {
+                    smoothstep(0.14f, 0.28f, t) * (1f - smoothstep(0.64f, 0.82f, t)) * visibility
+                } else {
+                    0f
+                }
+
+                // Coherent studio key-light halo behind the floating liquid-chrome sculpture.
+                if (glowRamp > 0.005f) {
+                    val keyLightCenter = Offset(
+                        x = size.width * (0.44f + tiltFactorY * 0.05f),
+                        y = centerY - mainRegionHeight * 0.08f,
+                    )
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                Color(0xFFDCE8FF).copy(alpha = 0.20f * glow),
-                                Color(0xFF9EB0CC).copy(alpha = 0.08f * glow),
+                                AmbientBlueWhite.copy(alpha = 0.17f * glowRamp),
+                                AmbientSlate.copy(alpha = 0.065f * glowRamp),
                                 Color.Transparent,
                             ),
-                            center = Offset(size.width / 2f, centerY),
-                            radius = size.width * 0.62f,
+                            center = keyLightCenter,
+                            radius = size.width * 0.60f,
                         ),
-                        radius = size.width * 0.62f,
-                        center = Offset(size.width / 2f, centerY),
+                        radius = size.width * 0.60f,
+                        center = keyLightCenter,
                     )
-                }
 
-                // Subtle studio floor horizon glow under the floating bars.
-                if (glow > 0f) {
+                    // Restrained studio floor horizon glow anchored beneath the bars.
                     drawOval(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.14f * glow),
+                                RimCoolTint.copy(alpha = 0.12f * glowRamp),
                                 Color.Transparent,
                             ),
-                            center = Offset(size.width / 2f, floorY),
-                            radius = size.width * 0.48f,
+                            center = Offset(size.width * 0.5f, floorY),
+                            radius = size.width * 0.46f,
                         ),
-                        topLeft = Offset(size.width * 0.06f, floorY - 12.dp.toPx()),
-                        size = Size(size.width * 0.88f, 24.dp.toPx()),
+                        topLeft = Offset(size.width * 0.08f, floorY - 10.dp.toPx()),
+                        size = Size(size.width * 0.84f, 20.dp.toPx()),
                     )
                 }
 
-                // Draw outer bars first and center peak last for true z-depth painter's order.
-                val drawOrder = (0 until barCount).sortedByDescending { abs(it - centerIdx) }
+                val densityPx = density
+                val bevelSteps = 4
 
-                for (i in drawOrder) {
-                    val progress = barProgress[i].value.coerceIn(0f, 1.35f)
-                    if (progress <= 0.01f) continue
+                // Painter's order: recessed outer dots first, center focal bar last.
+                for (orderIdx in BarDrawOrder.indices) {
+                    val i = BarDrawOrder[orderIdx]
+                    val distFromCenter = abs(i - centerIdx)
+
+                    // Precise symmetrical stagger starting from the center focal bar (index 4).
+                    val barStart = distFromCenter * 0.052f
+                    val barLocalT = ((t - barStart) / 0.34f).coerceIn(0f, 1f)
+                    if (barLocalT <= 0.005f) continue
+
+                    val barSpring = refinedSpring(barLocalT)
+                    val barAlpha = (smoothstep(0f, 0.22f, barLocalT) * visibility).coerceIn(0f, 1f)
+                    if (barAlpha <= 0.005f) continue
 
                     val depth = LogoBarDepth[i]
-                    val distFromCenter = abs(i - centerIdx)
-                    val waveAmp = if (distFromCenter == 4) 0.05f else 0.11f
-                    val wave = 1f + sin(phase - distFromCenter * 0.65f) * waveAmp * glow * (1f - distFromCenter * 0.07f)
+                    // Exit converges outer bars softly faster so the center leads the transition.
+                    val barExitLift = e * (0.04f + (1f - depth) * 0.06f)
 
-                    // Parallax scale makes center bars feel physically closer.
-                    val depthScale = 0.90f + depth * 0.14f
+                    // Organic, coordinated harmonic breathing unique per bar while remaining symmetric.
+                    val waveAmp = when (distFromCenter) {
+                        0 -> 0.045f // center dominant & composed
+                        4 -> 0.035f // outer dots stay refined spheres
+                        else -> 0.082f
+                    }
+                    val harmonic = sin(breathPhase * BarFreqMult[i] - distFromCenter * 0.58f)
+                    val wave = 1f + harmonic * waveAmp * eqWeight
+
+                    // Depth-based parallax scaling makes the center bar feel physically nearer.
+                    val depthScale = 0.89f + depth * 0.14f + barExitLift
                     val w = barWidth * depthScale
-                    val rawHeight = (maxBarHeight * LogoBarHeights[i] * progress * wave * depthScale)
+                    val rawHeight = (maxBarHeight * LogoBarHeights[i] * barSpring * wave * depthScale)
                         .coerceAtLeast(w)
                         .coerceAtMost(mainRegionHeight * 0.96f)
 
-                    val slotCenterX = i * (barWidth + gap) + barWidth / 2f
-                    val parallaxShiftX = (slotCenterX - size.width / 2f) * (depth - 0.5f) * 0.06f * (1f + abs(tiltFactorY))
-                    val x = slotCenterX - w / 2f + parallaxShiftX
-                    val top = centerY - rawHeight / 2f
-                    val corner = CornerRadius(w / 2f, w / 2f)
-                    val barCenterX = x + w / 2f
-                    val shimmerProximity = (1f - abs(barCenterX - shimmerX) / (size.width * 0.24f)).coerceIn(0f, 1f)
+                    val slotCenterX = i * (barWidth + gap) + barWidth * 0.5f
+                    val parallaxShiftX = (slotCenterX - size.width * 0.5f) * (depth - 0.5f) * 0.065f * (1f + abs(tiltFactorY))
+                    val x = slotCenterX - w * 0.5f + parallaxShiftX
+                    val top = centerY - rawHeight * 0.5f
+                    val barBottom = top + rawHeight
+                    val corner = CornerRadius(w * 0.5f, w * 0.5f)
+                    val barCenterX = x + w * 0.5f
 
-                    // Extrusion vector shifts slightly with 3D camera tilt.
-                    val extrudeX = (3.6.dp.toPx() * depth) * (0.65f - tiltFactorY * 0.7f)
-                    val extrudeY = (4.2.dp.toPx() * depth) * (0.55f + tiltFactorX * 0.8f)
+                    // Travelling light sweep Gaussian-like core + soft falloff per bar.
+                    val sweepDist = abs(barCenterX - sweepX) / (size.width * 0.18f)
+                    val sweepHit = if (sweepEnvelope > 0f) {
+                        exp(-sweepDist * sweepDist * 1.4f) * sweepEnvelope
+                    } else {
+                        0f
+                    }
 
-                    // 1. Soft dark drop shadow / ambient occlusion directly behind each extruded bar.
+                    // Coherent extrusion vector driven by virtual key light & camera angle.
+                    val extrudeX = (3.4f * densityPx * depth) * (0.62f - tiltFactorY * 0.65f)
+                    val extrudeY = (4.0f * densityPx * depth) * (0.58f + tiltFactorX * 0.72f)
+
+                    // 1. Depth-sensitive ambient occlusion shadow behind the machined wall.
                     drawRoundRect(
-                        color = Color.Black.copy(alpha = 0.55f * depth * progress.coerceAtMost(1f)),
-                        topLeft = Offset(x + extrudeX * 1.4f, top + extrudeY * 1.4f),
+                        color = Color.Black.copy(alpha = 0.58f * depth * barAlpha),
+                        topLeft = Offset(x + extrudeX * 1.45f, top + extrudeY * 1.45f),
                         size = Size(w, rawHeight),
                         cornerRadius = corner,
                     )
 
-                    // 2. Extruded 3D side bevel (thick metallic glass wall depth).
-                    val bevelSteps = 4
+                    // 2. Machined metallic 3D side extrusion bevels (smooth dark-to-silver wall).
                     for (step in bevelSteps downTo 1) {
-                        val t = step / bevelSteps.toFloat()
-                        val shade = (0.14f + (1f - t) * 0.28f) * (0.65f + depth * 0.35f)
+                        val s = step / bevelSteps.toFloat()
+                        val wallShade = (0.12f + (1f - s) * 0.28f + sweepHit * 0.08f) * (0.68f + depth * 0.32f)
                         drawRoundRect(
                             color = Color(
-                                red = shade * 0.94f,
-                                green = shade * 0.97f,
-                                blue = (shade * 1.05f).coerceAtMost(1f),
-                                alpha = (0.58f + (1f - t) * 0.32f) * progress.coerceAtMost(1f),
+                                red = (wallShade * 0.94f).coerceIn(0f, 1f),
+                                green = (wallShade * 0.97f).coerceIn(0f, 1f),
+                                blue = (wallShade * 1.04f).coerceIn(0f, 1f),
+                                alpha = (0.62f + (1f - s) * 0.28f) * barAlpha,
                             ),
-                            topLeft = Offset(x + extrudeX * t, top + extrudeY * t),
+                            topLeft = Offset(x + extrudeX * s, top + extrudeY * s),
                             size = Size(w, rawHeight),
                             cornerRadius = corner,
                         )
                     }
 
-                    // 3. Soft outer light bloom that flares as the specular band passes.
-                    val bloomPad = w * (0.28f + shimmerProximity * 0.14f)
-                    drawRoundRect(
-                        color = Color(0xFFEAF2FF).copy(
-                            alpha = (0.10f + shimmerProximity * 0.22f) * glow * depth * progress.coerceAtMost(1f),
-                        ),
-                        topLeft = Offset(x - bloomPad, top - bloomPad),
-                        size = Size(w + bloomPad * 2f, rawHeight + bloomPad * 2f),
-                        cornerRadius = CornerRadius(w * 0.82f, w * 0.82f),
-                    )
+                    // 3. Restrained optical bloom responding to the sweeping light core.
+                    val bloomAlpha = (0.075f + sweepHit * 0.21f) * glowRamp * depth * barAlpha
+                    if (bloomAlpha > 0.005f) {
+                        val bloomPad = w * (0.24f + sweepHit * 0.14f)
+                        drawRoundRect(
+                            color = AmbientBlueWhite.copy(alpha = bloomAlpha),
+                            topLeft = Offset(x - bloomPad, top - bloomPad),
+                            size = Size(w + bloomPad * 2f, rawHeight + bloomPad * 2f),
+                            cornerRadius = CornerRadius(w * 0.8f, w * 0.8f),
+                        )
+                    }
 
-                    // 4. Main curved 3D cylinder fill (horizontal lighting for real round volume).
+                    // 4. Primary curved cylindrical liquid-chrome body (multi-stop horizontal shading).
+                    val leftRimAlpha = (0.86f + sweepHit * 0.14f) * barAlpha
+                    val coreDarkAlpha = (0.72f + sweepHit * 0.16f) * barAlpha
+                    val rightBounceAlpha = (0.64f + sweepHit * 0.22f) * barAlpha
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color(0xFFFFFFFF).copy(alpha = 0.92f),
-                                Color(0xFFB5BDC9).copy(alpha = 0.72f + shimmerProximity * 0.22f),
-                                Color(0xFF343942).copy(alpha = 0.56f + shimmerProximity * 0.22f),
-                                Color(0xFF9AA3B0).copy(alpha = 0.68f + shimmerProximity * 0.24f),
-                                Color(0xFFF2F6FC).copy(alpha = 0.88f),
+                            colorStops = arrayOf(
+                                0.00f to RimWhiteColor.copy(alpha = leftRimAlpha),
+                                0.18f to CoreLightColor.copy(alpha = (0.76f + sweepHit * 0.20f) * barAlpha),
+                                0.44f to CoreDarkColor.copy(alpha = coreDarkAlpha),
+                                0.66f to CoreMidColor.copy(alpha = (0.62f + sweepHit * 0.24f) * barAlpha),
+                                0.86f to CoreLightColor.copy(alpha = rightBounceAlpha),
+                                1.00f to RimSilverColor.copy(alpha = (0.84f + sweepHit * 0.16f) * barAlpha),
                             ),
                             startX = x,
                             endX = x + w,
@@ -389,73 +412,118 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
                         cornerRadius = corner,
                     )
 
-                    // 5. Vertical studio reflection overlay across the glass tube.
+                    // 5. Environmental vertical studio reflection (top key light + dark horizon + floor bounce).
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.52f + shimmerProximity * 0.34f),
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.28f),
-                                Color.White.copy(alpha = 0.42f + shimmerProximity * 0.24f),
+                            colorStops = arrayOf(
+                                0.00f to Color.White.copy(alpha = (0.48f + sweepHit * 0.30f) * barAlpha),
+                                0.24f to Color.Transparent,
+                                0.56f to Color.Black.copy(alpha = 0.26f * barAlpha),
+                                0.84f to RimCoolTint.copy(alpha = (0.16f + sweepHit * 0.18f) * barAlpha),
+                                1.00f to Color.White.copy(alpha = (0.36f + sweepHit * 0.22f) * barAlpha),
                             ),
                             startY = top,
-                            endY = top + rawHeight,
+                            endY = barBottom,
                         ),
                         topLeft = Offset(x, top),
                         size = Size(w, rawHeight),
                         cornerRadius = corner,
                     )
 
-                    // 6. Crisp bright glass rim stroke around the front face.
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.98f),
-                                Color(0xFFC8D0DC).copy(alpha = 0.62f + shimmerProximity * 0.32f),
-                                Color.White.copy(alpha = 0.95f),
+                    // 6. Signature angled travelling light band interacting directly with the chrome face.
+                    if (sweepHit > 0.015f) {
+                        val bandOffset = (barCenterX - sweepX) * 0.22f
+                        drawRoundRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    RimWhiteColor.copy(alpha = 0.34f * sweepHit * barAlpha),
+                                    Color.Transparent,
+                                ),
+                                start = Offset(x - w * 0.3f, top + bandOffset),
+                                end = Offset(x + w * 1.3f, barBottom + bandOffset),
                             ),
-                            startY = top,
-                            endY = top + rawHeight,
-                        ),
-                        topLeft = Offset(x, top),
-                        size = Size(w, rawHeight),
-                        cornerRadius = corner,
-                        style = Stroke(width = (1.25f + depth * 0.55f).dp.toPx()),
-                    )
-
-                    // 7. Glossy spherical specular cap highlight at top of each glass capsule.
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (0.78f + shimmerProximity * 0.20f) * progress.coerceAtMost(1f)),
-                                Color.Transparent,
-                            ),
-                            center = Offset(x + w * 0.38f, top + w * 0.36f),
-                            radius = w * 0.44f,
-                        ),
-                        radius = w * 0.44f,
-                        center = Offset(x + w * 0.38f, top + w * 0.36f),
-                    )
-
-                    // 8. Sharp vertical specular streak down the left ridge of the cylinder.
-                    val streakHeight = (rawHeight - w * 0.72f).coerceAtLeast(0f)
-                    if (streakHeight > 2f) {
-                        val streakX = x + w * 0.26f
-                        drawLine(
-                            color = Color.White.copy(alpha = 0.66f + shimmerProximity * 0.30f),
-                            start = Offset(streakX, top + w * 0.36f),
-                            end = Offset(streakX, top + rawHeight - w * 0.36f),
-                            strokeWidth = (1.0f + depth * 0.35f).dp.toPx(),
+                            topLeft = Offset(x, top),
+                            size = Size(w, rawHeight),
+                            cornerRadius = corner,
                         )
                     }
 
-                    // 9. Faded studio floor reflection underneath each bar.
-                    val reflHeight = (rawHeight * 0.34f).coerceAtLeast(w * 0.65f)
-                    val reflTop = floorY + (mainRegionHeight - (top + rawHeight)) * 0.16f
+                    // 7. Fresnel-inspired machined edge rim stroke.
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color.White.copy(alpha = (0.94f + sweepHit * 0.06f) * barAlpha),
+                                0.50f to RimSilverColor.copy(alpha = (0.56f + sweepHit * 0.34f) * barAlpha),
+                                1.00f to RimWhiteColor.copy(alpha = (0.88f + sweepHit * 0.12f) * barAlpha),
+                            ),
+                            startY = top,
+                            endY = barBottom,
+                        ),
+                        topLeft = Offset(x, top),
+                        size = Size(w, rawHeight),
+                        cornerRadius = corner,
+                        style = Stroke(width = (1.15f + depth * 0.50f) * densityPx),
+                    )
+
+                    // 8. Top & subtle bottom spherical specular highlights on the rounded glass caps.
+                    val topSpecCenter = Offset(x + w * 0.36f, top + w * 0.35f)
+                    val topSpecRadius = w * 0.42f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = (0.72f + sweepHit * 0.24f) * barAlpha),
+                                Color.Transparent,
+                            ),
+                            center = topSpecCenter,
+                            radius = topSpecRadius,
+                        ),
+                        radius = topSpecRadius,
+                        center = topSpecCenter,
+                    )
+                    if (rawHeight > w * 1.5f) {
+                        val bottomSpecCenter = Offset(x + w * 0.62f, barBottom - w * 0.34f)
+                        val bottomSpecRadius = w * 0.34f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    RimCoolTint.copy(alpha = (0.30f + sweepHit * 0.22f) * barAlpha),
+                                    Color.Transparent,
+                                ),
+                                center = bottomSpecCenter,
+                                radius = bottomSpecRadius,
+                            ),
+                            radius = bottomSpecRadius,
+                            center = bottomSpecCenter,
+                        )
+                    }
+
+                    // 9. Internal glass ridge specular streak + faint opposite secondary edge glint.
+                    val streakSpan = rawHeight - w * 0.72f
+                    if (streakSpan > 2f) {
+                        val primaryStreakX = x + w * 0.25f
+                        drawLine(
+                            color = Color.White.copy(alpha = (0.56f + sweepHit * 0.34f) * barAlpha),
+                            start = Offset(primaryStreakX, top + w * 0.36f),
+                            end = Offset(primaryStreakX, barBottom - w * 0.36f),
+                            strokeWidth = (0.95f + depth * 0.32f) * densityPx,
+                        )
+                        val secondaryStreakX = x + w * 0.78f
+                        drawLine(
+                            color = RimCoolTint.copy(alpha = (0.20f + sweepHit * 0.22f) * barAlpha),
+                            start = Offset(secondaryStreakX, top + w * 0.44f),
+                            end = Offset(secondaryStreakX, barBottom - w * 0.44f),
+                            strokeWidth = 0.65f * densityPx,
+                        )
+                    }
+
+                    // 10. Restrained studio floor mirror reflection anchored beneath each capsule.
+                    val reflHeight = (rawHeight * 0.30f).coerceAtLeast(w * 0.58f)
+                    val reflTop = floorY + (mainRegionHeight - barBottom) * 0.14f
                     drawRoundRect(
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color(0xFFDDE6F5).copy(alpha = (0.18f + shimmerProximity * 0.10f) * glow * depth * progress.coerceAtMost(1f)),
+                                ReflectionBaseColor.copy(alpha = (0.14f + sweepHit * 0.08f) * glowRamp * depth * barAlpha),
                                 Color.Transparent,
                             ),
                             startY = reflTop,
@@ -470,24 +538,33 @@ fun BeatWaveIntro(onFinished: () -> Unit) {
 
             Spacer(Modifier.height(10.dp))
 
+            // Wordmark: zero per-frame TextStyle recomposition — all animated transforms live in graphicsLayer.
             Text(
                 text = "BEATWAVE",
                 style = TextStyle(
-                    color = Color.White.copy(alpha = 0.96f),
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = wordmarkTracking.value.sp,
+                    color = Color.White.copy(alpha = 0.94f),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 7.5.sp,
                     shadow = Shadow(
-                        color = Color(0xFF9EB4D8).copy(alpha = 0.55f),
+                        color = WordmarkShadowColor.copy(alpha = 0.48f),
                         offset = Offset(0f, 3f),
-                        blurRadius = 14f,
+                        blurRadius = 12f,
                     ),
                 ),
                 modifier = Modifier.graphicsLayer {
-                    alpha = wordmarkAlpha.value
-                    translationY = wordmarkOffset.value
-                    rotationX = (1f - wordmarkAlpha.value) * 28f
-                    cameraDistance = 12f * density
+                    val t = timeline.value
+                    val e = exitProgress.value
+                    val revealT = StudioDecelEasing.transform(smoothstep(0.28f, 0.62f, t))
+
+                    // Subtle depth settle & slight horizontal tracking compression via scaleX.
+                    alpha = (revealT * (1f - smoothstep(0.0f, 0.72f, e))).coerceIn(0f, 1f)
+                    translationY = (1f - revealT) * 16f * density + e * 10f * density
+                    rotationX = (1f - revealT) * 26f - e * 12f
+                    val trackScale = (1.12f - 0.12f * revealT) * (1f + e * 0.06f)
+                    scaleX = trackScale
+                    scaleY = 0.96f + 0.04f * revealT
+                    cameraDistance = 13.5f * density
                 },
             )
         }
