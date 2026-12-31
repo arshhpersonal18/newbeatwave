@@ -139,7 +139,7 @@ fun AdminPanelScreen(navController: NavController) {
 
                 Text(
                     text = "Enter the admin password stored in Firestore to manage announcements and user feedbacks.",
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     color = colors.secondaryLabel,
                 )
 
@@ -384,7 +384,7 @@ fun AdminPanelScreen(navController: NavController) {
                     )
                     Text(
                         text = if (announcementVersion > 0) "Version $announcementVersion" else "Not published yet",
-                        style = IosTheme.typography.caption1,
+                        style = IosTheme.typography.caption,
                         color = colors.secondaryLabel,
                     )
                 }
@@ -501,7 +501,7 @@ fun AdminPanelScreen(navController: NavController) {
             ) {
                 Text(
                     text = if (savingAnnouncement) "Saving…" else "Save Announcement",
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
                 )
@@ -711,7 +711,7 @@ private fun EmptyFeedbackCard(text: String) {
             .padding(20.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, style = IosTheme.typography.subhead, color = colors.secondaryLabel)
+        Text(text = text, style = IosTheme.typography.subheadline, color = colors.secondaryLabel)
     }
 }
 
@@ -770,7 +770,7 @@ private fun PendingFeedbackCard(
         if (meta.isNotEmpty()) {
             Text(
                 text = meta.joinToString(" • "),
-                style = IosTheme.typography.caption1,
+                style = IosTheme.typography.caption,
                 color = colors.secondaryLabel,
             )
         }
@@ -792,7 +792,7 @@ private fun PendingFeedbackCard(
             ) {
                 Text(
                     text = "Decline",
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.systemRed,
                 )
@@ -808,7 +808,7 @@ private fun PendingFeedbackCard(
             ) {
                 Text(
                     text = "Accept",
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.systemGreen,
                 )
@@ -874,7 +874,7 @@ private fun AcceptedFeedbackCard(
         if (meta.isNotEmpty()) {
             Text(
                 text = meta.joinToString(" • "),
-                style = IosTheme.typography.caption1,
+                style = IosTheme.typography.caption,
                 color = colors.secondaryLabel,
             )
         }
@@ -914,7 +914,7 @@ private fun AcceptedFeedbackCard(
                 )
                 Text(
                     text = if (item.completed) "Completed" else "Mark Completed",
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     fontWeight = FontWeight.Medium,
                     color = if (item.completed) colors.systemGreen else colors.label,
                 )
@@ -933,7 +933,7 @@ private fun AcceptedFeedbackCard(
                 ) {
                     Text(
                         text = "Delete",
-                        style = IosTheme.typography.subhead,
+                        style = IosTheme.typography.subheadline,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.systemRed,
                     )

@@ -158,7 +158,7 @@ fun SuggestionScreen(navController: NavController) {
                     )
                     Text(
                         text = "${feedback.length}/1500",
-                        style = IosTheme.typography.caption1,
+                        style = IosTheme.typography.caption,
                         color = colors.tertiaryLabel,
                     )
                 }
@@ -216,7 +216,7 @@ fun SuggestionScreen(navController: NavController) {
                 )
                 Text(
                     text = msg,
-                    style = IosTheme.typography.subhead,
+                    style = IosTheme.typography.subheadline,
                     color = if (statusIsError) colors.systemRed else colors.systemGreen,
                 )
             }

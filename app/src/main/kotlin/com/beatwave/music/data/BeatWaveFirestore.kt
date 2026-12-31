@@ -106,6 +106,7 @@ object BeatWaveFirestore {
                     announcementRef.set(missing, SetOptions.merge()).await()
                 }
             }
+            Unit
         }.onFailure { err ->
             Timber.w(err, "Firestore initialization failed")
         }
@@ -245,12 +246,14 @@ object BeatWaveFirestore {
                 )
                 batch.delete(pendingRef)
             }.await()
+            Unit
         }
     }
 
     suspend fun declineFeedback(id: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             db.collection(COLLECTION_PENDING_FEEDBACKS).document(id).delete().await()
+            Unit
         }
     }
 
@@ -262,12 +265,14 @@ object BeatWaveFirestore {
                     "completedAt" to if (completed) FieldValue.serverTimestamp() else null,
                 ),
             ).await()
+            Unit
         }
     }
 
     suspend fun deleteAcceptedFeedback(id: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             db.collection(COLLECTION_ACCEPTED_FEEDBACKS).document(id).delete().await()
+            Unit
         }
     }
 }
